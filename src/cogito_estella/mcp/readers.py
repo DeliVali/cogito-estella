@@ -8,6 +8,7 @@ import re
 import subprocess
 import zipfile
 from email import message_from_bytes, policy
+from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from xml.etree import ElementTree
@@ -32,6 +33,7 @@ CODE_NAMES = ("dockerfile", "containerfile", "makefile", "jenkinsfile", "procfil
               "dangerfile", "guardfile", "berksfile", "build", "workspace", "codeowners")
 
 
+@lru_cache(maxsize=65536)
 def is_prose(name: str) -> bool:
     """Raw text and extensionless notes read as prose; a code or config file does not."""
     p = Path(name)

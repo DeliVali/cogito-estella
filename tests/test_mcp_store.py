@@ -555,18 +555,20 @@ def test_ask_caps_the_id_list_of_one_grouped_fact_line(fake_extractor):
     assert "11" not in line                       # the ellipsis carries no readable edge id
 
 
-def test_ask_builds_the_lexical_scorer_once_per_corpus(ask_store, monkeypatch):
+def test_ask_reads_only_the_documents_that_changed(ask_store, monkeypatch):
     import cogito_estella.mcp.store as store_mod
-    built = []
-    real = store_mod.LexicalScorer
-    monkeypatch.setattr(store_mod, "LexicalScorer",
-                        lambda sentences: built.append(len(sentences)) or real(sentences))
-    ask_store.ask(Q)
+    read = []
+    real = store_mod._token_sets
+    monkeypatch.setattr(ask_store._universe, "_token_sets",
+                        lambda src, texts: read.append(src) or real(src, texts))
+    first = ask_store.ask(Q)
     ask_store.ask("what about the committee?")
-    assert built == [3]                            # one IDF pass, not one per question
+    assert read == ["t"]                           # one pass over the words, not one per question
     ask_store.ingest_text("The decoder is new here.", "u")
-    ask_store.ask(Q)
-    assert built == [3, 4]                         # a new document invalidates it
+    assert "is new here" in ask_store.ask("what is new about the decoder?")
+    assert read == ["t", "u"]                      # a new document is read alone
+    ask_store.drop_source("u")
+    assert ask_store.ask(Q) == first               # and leaves nothing behind
 
 
 def test_ask_releases_the_lock_before_encoding_the_question(fake_extractor):

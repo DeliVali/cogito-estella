@@ -136,6 +136,7 @@ class Tools:
     def _index(self, paths: list[Path]) -> None:
         try:
             results = [r for p in paths for r in self.store.ingest_path(p)]
+            self.store.warm()
             print(f"cogito-mcp: {_ingest_summary(results, errors=len(results))}",
                   file=sys.stderr)
         except BaseException as exc:               # noqa: BLE001 - a dead thread must say why

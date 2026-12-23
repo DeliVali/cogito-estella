@@ -2,7 +2,7 @@
 
 Format: [Keep a Changelog 1.1](https://keepachangelog.com/) · Versioning: [SemVer 2.0.0](https://semver.org/).
 
-## [Unreleased]
+## [0.21.0] - 2026-12-23
 
 ### Fixed
 - **An edit reaches the next answer.** The index was read once, at startup: an agent that changed `TIMEOUT = 5` to `30` and then asked got `5` back until the server restarted. Every call now compares the files' names, sizes and times first, reads again what changed, adds new files and drops deleted ones. An unchanged tree costs a directory listing; where that takes over half a second it runs for at most a tenth of the time. Files deleted between two sessions also leave the saved index.

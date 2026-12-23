@@ -1,4 +1,4 @@
-# Cogito Estella (v0.20.1)
+# Cogito Estella (v0.21.0)
 
 [![CI](https://github.com/DeliVali/cogito-estella/actions/workflows/ci.yml/badge.svg)](https://github.com/DeliVali/cogito-estella/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/cogito-estella)](https://pypi.org/project/cogito-estella/)
@@ -242,7 +242,7 @@ repeats it, with no model:
 | :--- | ---: | ---: | ---: |
 | BM25 over 15-line chunks | 59.2 % | 69.7 % | 80.1 % |
 | Estella 0.20.1 | 74.2 % | 80.1 % | 87.5 % |
-| **Estella now** | **80.1 %** | **86.2 %** | **92.2 %** |
+| **Estella 0.21.0** | **80.1 %** | **86.2 %** | **92.2 %** |
 | Semble, as its authors report it | | 82.5 % | 90.8 % |
 
 The last row comes from Semble's own benchmark page and counts tokens a little differently,

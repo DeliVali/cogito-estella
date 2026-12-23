@@ -96,11 +96,12 @@ CLIENTS = (
 )
 
 
-def server_command(docs: list[Path], project: Path) -> tuple[str, list[str]]:
+def server_command(docs: list[Path], project: Path, memory: bool = False) -> tuple[str, list[str]]:
     """The command an agent will launch, in absolute terms: a GUI client does not start
     in this directory and may not share this shell's PATH. Under `uvx` the environment
     is temporary, so the entry launches through `uvx` again."""
-    args = [*(str(d.resolve()) for d in docs), "--dir", str((project / ".cogito").resolve())]
+    args = [*(str(d.resolve()) for d in docs), "--dir", str((project / ".cogito").resolve()),
+            *(["--memory"] if memory else [])]
     if "uv" in Path(sys.prefix).parts and any("archive" in x for x in Path(sys.prefix).parts):
         return "uvx", [NAME, *args]
     exe = Path(sys.executable).parent / ("cogito-mcp.exe" if os.name == "nt" else "cogito-mcp")
@@ -108,7 +109,7 @@ def server_command(docs: list[Path], project: Path) -> tuple[str, list[str]]:
     return found, args
 
 
-READ_ONLY_TOOLS = ["ask", "query", "provenance", "search", "entities", "stats"]
+READ_ONLY_TOOLS = ["ask", "recall", "query", "provenance", "search", "entities", "stats"]
 # per-client key that skips the confirmation prompt: read-only tools by name where the client
 # lists them; Gemini CLI and Qwen Code only trust a whole server (its one write is `ingest`)
 AUTO_APPROVE = {"kiro": ("autoApprove", READ_ONLY_TOOLS), "cline": ("alwaysAllow", READ_ONLY_TOOLS),
@@ -203,6 +204,8 @@ def run(argv: list[str], home: Path | None = None, project: Path | None = None,
                                                        "else the current directory)")
     ap.add_argument("--clients", help="comma-separated keys: " +
                                       ", ".join(c.key for c in CLIENTS))
+    ap.add_argument("--memory", action="store_true",
+                    help="also remember conversations across sessions")
     ap.add_argument("--yes", action="store_true", help="write without asking")
     ap.add_argument("--print", dest="print_only", action="store_true",
                     help="only print the entry, for any other client or harness")
@@ -214,7 +217,7 @@ def run(argv: list[str], home: Path | None = None, project: Path | None = None,
     if missing:
         out(f"{NAME}: not found: {', '.join(map(str, missing))}")
         return 2
-    command, args = server_command(docs, project)
+    command, args = server_command(docs, project, ns.memory)
     if ns.print_only:
         out(generic_snippet(command, args, docs))
         return 0
@@ -255,5 +258,8 @@ def run(argv: list[str], home: Path | None = None, project: Path | None = None,
         backup = write(path, text)
         out(f"  wrote {path}" + (f" (backup: {backup.name})" if backup else ""))
     out("Done. Restart your agent; it now has the `ask` tool over your documents.")
+    if ns.memory:
+        out("It also has `recall` and `remember`. To remember every turn without the model "
+            f"deciding to: `{NAME} hook --print claude-code` (or codex, gemini).")
     out(f"Other clients: `{NAME} setup --print`.")
     return 0

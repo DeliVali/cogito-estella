@@ -2,6 +2,20 @@
 
 Format: [Keep a Changelog 1.1](https://keepachangelog.com/) · Versioning: [SemVer 2.0.0](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Memory of past conversations, for any harness.** `Memory(".cogito")` keeps every message in one SQLite file (`remember`, about 0.2 ms) and returns the ones that answer a question, dated, within a token budget (`recall`, about 1 ms); `forget` removes them from the answers and the disk. Over MCP (`--memory`: `recall`, `remember`, `forget`), HTTP (`/remember`, `/recall`, `/forget`), commands, Python, and hooks for Claude Code, Codex and Gemini CLI (`cogito-estella hook`), which need no decision from the model. LoCoMo, five held-out conversations, share of the answering messages in 500 tokens: 74.4 %, against 60.8 % for BM25 and 62.4 % for `ask` with each message as a document.
+- `context` (Python, the MCP prompt and `POST /context`) adds what memory holds when it bears on the question.
+- `setup --memory`.
+
+### Changed
+- **An answer after an edit no longer rebuilds the index.** The words of the whole project were read again after any change: 8.0 s on redis, now 0.31 s; other questions 0.53 → 0.14 s. The replies are the same (101 questions over five repositories, compared as text). With vectors, code lines no longer take a row of the vector matrix.
+- After an edit, `.cogito/graph.json` is written at most 1/20 of the time instead of every time.
+
+### Fixed
+- **One text over a million characters no longer leaves the whole folder without an index**: spaCy refused it and the indexing stopped there.
+
 ## [0.21.0] - 2026-12-23
 
 ### Fixed

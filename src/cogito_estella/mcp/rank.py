@@ -225,6 +225,11 @@ class LexicalScorer:
     def slots(self) -> int:
         return self._alive.size
 
+    @property
+    def alive(self) -> np.ndarray:
+        """Whether each slot is still in the corpus."""
+        return self._alive
+
     def add(self, token_sets: Sequence[Iterable[str]]) -> int:
         """Append sentences given as token sets; returns the slot of the first one."""
         first, rows, df = self._alive.size, self._rows, self.df
@@ -259,18 +264,21 @@ class LexicalScorer:
 
     def scores(self, question: str, boost: Iterable[int] | None = None) -> np.ndarray:
         """One score per sentence, in corpus order."""
-        q = list(dict.fromkeys(tokenize(question)))        # a repeated token weighs once
-        out = np.zeros(self._alive.size)
+        q = dict.fromkeys(tokenize(question), 1.0)         # a repeated token weighs once
         denom = sum(self.idf_of(t) for t in q)
-        if denom > 0:
-            for t in q:
-                rows = self._rows.get(t)
-                if rows is not None:               # a copy: a held buffer blocks the next add
-                    out[np.array(rows, dtype=np.intp)] += self.idf_of(t)
-            out /= denom
+        out = self.weigh(q) / denom if denom > 0 else np.zeros(self._alive.size)
         if self.n != out.size:
             out = out[self._alive]
         return _boost(out, boost)
+
+    def weigh(self, tokens: dict[str, float]) -> np.ndarray:
+        """The weighted IDF of the tokens each slot holds, retired slots included."""
+        out = np.zeros(self._alive.size)
+        for t, weight in tokens.items():
+            rows = self._rows.get(t)
+            if rows is not None:                   # a copy: a held buffer blocks the next add
+                out[np.array(rows, dtype=np.intp)] += weight * self.idf_of(t)
+        return out
 
     def score(self, question: str, boost: Iterable[int] | None = None) -> list[float]:
         return self.scores(question, boost).tolist()

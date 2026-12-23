@@ -18,6 +18,7 @@ from cogito_estella.mcp.store import ASK_SCORERS, SCORER_ALIASES, GraphStore, Te
 from cogito_estella.mcp.tokens import ntok
 from cogito_estella.mcp.vectors import lite_factory
 from cogito_estella.mcp.weights import WeightsError, ensure_spacy_model, resolve
+from cogito_estella.memory import NOTHING, RELEVANT, Memory
 
 INSTRUCTIONS = ("Knowledge-graph memory over documents. `ingest` a file, directory or text "
                 "once (zero LLM tokens). Start every question with `ask`: it returns the graph "
@@ -36,6 +37,9 @@ COMPACT_INSTRUCTIONS = ("Answers questions from local documents without reading 
 # answers from the documents
 CONTEXT_TEMPLATE = "Context from the indexed documents for this question:\n{context}\n\n" \
                    "Question: {question}"
+MEMORY_TEMPLATE = "Possibly relevant, from earlier conversations (it may be out of date):\n{past}"
+MEMORY_INSTRUCTIONS = (" `recall` finds what was said or decided in earlier conversations; "
+                       "`remember` keeps a fact for later ones.")
 PROFILES = ("full", "compact")
 CORPUS_NAMES = 6                  # sources named in the compact `ask` description
 INDEX_WAIT = 60.0                 # seconds a tool waits for the startup indexing
@@ -47,6 +51,13 @@ ASK_BUDGET_MIN, ASK_BUDGET_MAX = 100, 4000
 DEFAULT_BUDGET = 300
 DEFAULT_SCORER = "learned"        # what `ask` ranks with when the operator sets nothing
 SCORER_ENV = "COGITO_ASK_SCORER"
+
+
+def with_context(question: str, docs: str = "", past: str = "") -> str:
+    """The question with what the documents and the memory hold about it in front."""
+    text = CONTEXT_TEMPLATE.format(context=docs, question=question) if docs \
+        else f"Question: {question}" if past else question
+    return MEMORY_TEMPLATE.format(past=past) + "\n\n" + text if past else text
 
 
 def resolve_scorer(value: str | None = None) -> str:
@@ -105,10 +116,13 @@ def corpus_label(names) -> str:
 class Tools:
     """Tool bodies bound to one store; plain callables so they can be unit-tested."""
 
-    def __init__(self, store: GraphStore, profile: str = "full", budget: int = DEFAULT_BUDGET):
+    def __init__(self, store: GraphStore, profile: str = "full", budget: int = DEFAULT_BUDGET,
+                 memory: Memory | None = None, documents: bool = True):
         if profile not in PROFILES:
             raise ValueError(f"unknown profile {profile!r}; use one of: {', '.join(PROFILES)}")
         self.store = store
+        self.memory = memory
+        self.documents = documents                 # False: a server for the memory alone
         self.profile = profile
         self.budget = _clamp_budget(budget)
         # read once: one run must rank every question the same way
@@ -200,9 +214,29 @@ class Tools:
         if wait:
             return self._charge("context", wait)
         reply = self.store.ask_compact(question, self.budget, self.scorer,
-                                       widen_to=min(2 * self.budget, ASK_BUDGET_MAX))
-        return self._charge("context", CONTEXT_TEMPLATE.format(context=reply,
-                                                               question=question))
+                                       widen_to=min(2 * self.budget, ASK_BUDGET_MAX)) \
+            if self.documents else ""
+        past = self.memory.recall(question, relevant=RELEVANT) if self.memory is not None else ""
+        return self._charge("context", with_context(question, reply, past))
+
+    def recall(self, question: str, **options) -> str:
+        return self._charge("recall", self.memory.recall(question, **options) or NOTHING)
+
+    def remember(self, text: str) -> str:
+        if not text.strip():
+            return self._charge("remember", "nothing to remember: the text is empty")
+        self.memory.remember(text)
+        return self._charge("remember", "remembered")
+
+    def forget(self, text: str) -> str:
+        """By its words, not an id: a reply never spends tokens on ids. One at a time, so a
+        common word cannot empty the memory."""
+        ids = self.memory.find(text.strip()) if text.strip() else []
+        if len(ids) != 1:
+            return self._charge("forget", f"nothing forgotten: {len(ids) or 'no'} memories "
+                                "contain that text; pass the exact words of one")
+        self.memory.forget(ids)
+        return self._charge("forget", "forgotten")
 
     def ingest(self, path_or_text: str, source: str = "") -> str:
         if not path_or_text.strip():
@@ -261,13 +295,18 @@ def build_server(store: GraphStore, tools: Tools | None = None, corpus=None,
     the compact profile leaves `ingest` out, the operator having indexed the corpus."""
     from mcp.server.mcpserver import MCPServer
     t = tools or Tools(store)
-    if t.profile == "compact":
-        mcp = MCPServer("cogito", instructions=COMPACT_INSTRUCTIONS)
+    said = MEMORY_INSTRUCTIONS if t.memory is not None else ""
+    if not t.documents:
+        mcp = MCPServer("cogito", instructions=said.strip())
+    elif t.profile == "compact":
+        mcp = MCPServer("cogito", instructions=COMPACT_INSTRUCTIONS + said)
         _register_compact(mcp, t, sorted(store.docs) if corpus is None else list(corpus),
                           indexed_at_startup)
     else:
-        mcp = MCPServer("cogito", instructions=INSTRUCTIONS)
+        mcp = MCPServer("cogito", instructions=INSTRUCTIONS + said)
         _register_full(mcp, t)
+    if t.memory is not None:
+        _register_memory(mcp, t)
     _register_context(mcp, t)
     store.ledger.schema_tokens = schema_tokens(mcp)
     return mcp
@@ -321,12 +360,87 @@ def register_rest(mcp, t: Tools) -> None:
                 lambda: fn(question, **kwargs)))
         mcp.custom_route(f"/{name}", methods=["POST"], name=name)(handler)
 
-    route("ask", t.ask)
+    if t.documents:
+        route("ask", t.ask)
     route("context", t.context)
+    if t.memory is not None:
+        _register_memory_rest(mcp, t)
 
     @mcp.custom_route("/health", methods=["GET"], name="health")
     async def health(request):
         return PlainTextResponse("ok")
+
+
+RECALL_OPTIONS = ("budget", "session", "exclude", "since", "until", "relevant")
+
+
+def _register_memory_rest(mcp, t: Tools) -> None:
+    """`POST /remember` (one message, or `{"messages": [...]}`), `/recall` and `/forget`.
+
+    A page open in a browser can post to localhost too: what comes from another origin, or is
+    not declared as JSON (which a browser sends without asking first), is refused."""
+    from urllib.parse import urlsplit
+
+    import anyio
+    from starlette.responses import JSONResponse, PlainTextResponse
+
+    def remember(body):
+        items = body.get("messages", [body])
+        if not all(isinstance(x["text"], str) for x in items):
+            raise TypeError
+        return JSONResponse({"ids": t.memory.remember_all(items)})
+
+    def recall(body):
+        if not isinstance(body["question"], str):
+            raise TypeError
+        return PlainTextResponse(t.recall(
+            body["question"], **{k: body[k] for k in RECALL_OPTIONS if k in body}))
+
+    def forget(body):
+        return JSONResponse({"forgotten": t.memory.forget(body.get("id"),
+                                                          session=body.get("session"))})
+
+    def route(name, fn, usage):
+        async def handler(request):
+            origin = request.headers.get("origin")
+            if origin and urlsplit(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                return JSONResponse({"error": "another origin"}, status_code=403)
+            if request.headers.get("content-type", "").split(";")[0] != "application/json":
+                return JSONResponse({"error": "send application/json"}, status_code=415)
+            try:
+                body = await request.json()
+                return await anyio.to_thread.run_sync(lambda: fn(body))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return JSONResponse({"error": f"send {usage}"}, status_code=400)
+        mcp.custom_route(f"/{name}", methods=["POST"], name=name)(handler)
+
+    route("remember", remember, '{"text": "...", "session": "...", "speaker": "...", "id": '
+                                '"..."} or {"messages": [...]}')
+    route("recall", recall, '{"question": "...", "session": "...", "exclude": ["id"]}')
+    route("forget", forget, '{"id": "..."} or {"session": "..."}')
+
+
+def _register_memory(mcp, t: Tools) -> None:
+    READ_ONLY, WRITES = _annotations()
+    from mcp.types import ToolAnnotations
+
+    @mcp.tool(description="What was said, decided or found in earlier conversations, or earlier "
+                          "in this one if you no longer see it. Use it before saying you do "
+                          "not know or asking the user again.", annotations=READ_ONLY)
+    def recall(question: str) -> str:
+        return t.recall(question)
+
+    @mcp.tool(description="Keep one fact for later conversations: a decision, a preference, a "
+                          "result. One sentence that makes sense on its own.",
+              annotations=WRITES)
+    def remember(text: str) -> str:
+        return t.remember(text)
+
+    @mcp.tool(description="Delete one memory, when the user asks. Pass its exact words.",
+              annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                          openWorldHint=False))
+    def forget(text: str) -> str:
+        return t.forget(text)
 
 
 def _register_context(mcp, t: Tools) -> None:
@@ -480,6 +594,13 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "a process: MCP at /mcp, plus POST /ask and /context with "
                          '{"question": "..."} (HOST defaults to 127.0.0.1; there is no '
                          "authentication, so keep it on localhost or behind your own proxy)")
+    ap.add_argument("--memory", action="store_true",
+                    help="also remember conversations across sessions: tools `recall`, "
+                         "`remember` and `forget`, kept in --dir; alone, without PATH, it "
+                         "serves the memory only")
+    ap.add_argument("--memory-dir", type=Path, metavar="DIR",
+                    help="where the memory is kept (implies --memory), to share one between "
+                         "projects")
     ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
                     help=f"token budget of one `ask` reply ({ASK_BUDGET_MIN}-{ASK_BUDGET_MAX}; "
                          f"default {DEFAULT_BUDGET})")
@@ -488,7 +609,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         ns.ingest = [*(ns.ingest or []), *ns.paths]
         ns.lite = ns.lite or not ns.full
         ns.profile = ns.profile or "compact"
-    ns.profile = ns.profile or "full"
+    ns.memory = ns.memory or ns.memory_dir is not None
+    ns.memory_only = ns.memory and not (ns.ingest or ns.lite or ns.full)
+    ns.lite = ns.lite or ns.memory_only          # nothing of the graph model is needed
+    ns.profile = ns.profile or ("compact" if ns.memory_only else "full")
     return ns
 
 
@@ -552,6 +676,9 @@ def main(argv=None) -> None:
         sys.exit(run(argv[1:]))
     if argv and argv[0] in ("ask", "context"):
         sys.exit(_query(argv[0], argv[1:]))
+    if argv and argv[0] in ("remember", "recall", "forget", "hook"):
+        from cogito_estella.memory_cli import run as run_memory
+        sys.exit(run_memory(argv))
     ns = parse_args(argv)
     try:                                       # a knob that names no scorer stops the run here,
         resolve_scorer()                       # before a model load makes the failure expensive
@@ -592,7 +719,10 @@ def main(argv=None) -> None:
         space = _encoder_line(weights.encoder) if weights.encoder else "encoder=from-checkpoints"
     print(f"cogito-mcp: graph {store.path} edges={len(store.edges)} docs={len(store.docs)} "
           + space, file=sys.stderr)
-    tools = Tools(store, ns.profile, ns.budget)
+    memory = Memory(ns.memory_dir or ns.dir) if ns.memory else None
+    if memory is not None:
+        print(f"cogito-mcp: memory {memory.path} messages={len(memory)}", file=sys.stderr)
+    tools = Tools(store, ns.profile, ns.budget, memory, documents=not ns.memory_only)
     paths = ns.ingest or []
     corpus = sorted(set(store.docs) | {n for p in paths for n in source_names(p, ns.gitignore)})
     try:

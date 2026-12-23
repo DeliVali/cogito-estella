@@ -16,9 +16,17 @@
 
 <!-- mcp-name: io.github.DeliVali/cogito-estella -->
 
-Your agent reads a few hundred tokens instead of whole files. Point Estella at a folder
-of documents or code; for every question it returns only the lines that answer it, each
-tagged with its file and section. Indexing spends no LLM tokens.
+Context and memory for any agent harness. A model only knows what fits in its window, and
+forgets it when the session ends. Estella keeps the rest outside and brings back the few
+hundred tokens that answer the question at hand:
+
+- **from your files**: point it at a folder of documents or code, and it returns only the
+  lines that answer, each tagged with its file and section;
+- **from past conversations** ([memory](#memory-for-any-harness)): hand it every message, and
+  it returns the ones that answer, with their dates.
+
+Neither spends LLM tokens or calls a model over the network. It plugs in over MCP, HTTP, a
+command, Python or the hooks of Claude Code, Codex and Gemini CLI.
 
 In long Claude Code sessions over a mixed project (code, PDF, Word, Excel, PowerPoint),
 Opus answered 39 of 40 questions with Estella and 24 with its own `Read`/`Grep`, for
@@ -80,6 +88,60 @@ the agent's own file tools added next to it, accuracy stayed the same and tokens
 14 to 28 %, and a small local model lost a quarter of its answers to reading whole files.
 Keep the file tools for editing. Many small models never call a tool at all; send them
 `docs.context(question)` as the user message, or use the server's `context` prompt.
+
+## Memory for any harness
+
+```python
+from cogito_estella import Memory
+
+memory = Memory(".cogito")                              # one SQLite file, kept between sessions
+memory.remember("Staging listens on 5433, 5432 was taken.",
+                session="monday", speaker="assistant")  # every message, about 0.2 ms each
+memory.recall("which port is staging on?")              # about 1 ms
+```
+
+```
+From memory, oldest first:
+[2026-03-05]
+user: Which port does the staging database use?
+assistant: Staging listens on 5433, 5432 was taken.
+```
+
+A harness calls `remember` on each message and puts `recall(question)`, or
+`context(question)`, in front of the next one. It never needs the model to decide to look.
+What matters in practice:
+
+- **Only what is no longer in view.** `recall(q, exclude=ids)` leaves out the messages still
+  in the context window. After a compaction, stop excluding the ones that were folded away.
+- **Only when it bears on the question.** `context` (and `recall(q, relevant=0.6)`) add
+  nothing to "thanks!" or to a question memory knows nothing about.
+- **Scopes.** `session=` (one or several), `since=` and `until=`.
+- **Forgetting is real.** `forget(id)` or `forget(session=...)` removes the text from the
+  answers, from the disk, and from other processes using the same memory.
+- **Several agents, one memory.** Processes that open the same folder see each other's
+  messages at the next call.
+
+`Estella("docs/", memory=".cogito").context(question)` answers from both the documents and
+the memory.
+
+| From | Command |
+| :--- | :--- |
+| Any MCP client | `cogito-mcp docs/ --memory`, or `cogito-mcp --memory` alone: tools `recall`, `remember`, `forget` (193 tokens of definitions). `cogito-estella setup docs/ --memory` writes it |
+| Any language over HTTP | `cogito-mcp --memory --http 8765`: `POST /remember` with `{"text", "session", "speaker", "id", "at"}` or `{"messages": [...]}`, `POST /recall` with `{"question", "session", "exclude", "budget"}`, `POST /forget` |
+| Any language, one shot | `cogito-estella remember "..."` (`-` reads JSON lines), `recall "..."`, `forget --id ID` |
+| Claude Code, Codex, Gemini CLI | `cogito-estella hook --print claude-code` (or `codex`, `gemini`) prints the hooks to add |
+
+With the hooks the agent needs no tool call: every prompt and every final answer is
+remembered, and a prompt that past sessions bear on gets up to 300 tokens of them, about a
+quarter of a second later. Messages of the current session are left out until it is
+compacted. Strings that look like keys or passwords are replaced by `[secret]` before they
+are stored; that is a net with holes, not a guarantee. The file is readable by its owner
+only and `.cogito` keeps itself out of git. `--memory-dir ~/.cogito` shares one memory
+between projects.
+
+The search is by words (any script, inflected forms meet by their first five letters), so a
+paraphrase that shares no word with what was said is missed. Memory stores what was said, not
+what is true: replies come dated and in order so that the later statement is seen last.
 
 ## What it reads
 
@@ -189,11 +251,16 @@ On first run the full server downloads its weights from
 - `query(entity)`, `provenance(edge_ids)`, `search(term)`, `entities(prefix)`, `stats()`:
   graph and text lookups for when one `ask` is not enough (full profile).
 
+- `recall(question)`, `remember(text)`, `forget(text)`: with `--memory`
+  ([above](#memory-for-any-harness)).
+
 Every tool declares MCP annotations: the readers are read-only and `ingest` never
-deletes, which lets clients such as Codex run them unattended.
+deletes, which lets clients such as Codex run them unattended; `forget` is marked
+destructive.
 
 Server flags: `--full`, `--profile compact|full`, `--ingest PATH`, `--budget`, `--http`,
-`--dir`, `--device`, `--no-download`, `--no-vectors`, `--no-gitignore`.
+`--dir`, `--device`, `--no-download`, `--no-vectors`, `--no-gitignore`, `--memory`,
+`--memory-dir`.
 
 ## Measured
 
@@ -250,6 +317,34 @@ so read it as "close", not as a win. The gain over 0.20.1 is in questions that a
 name (59.1 % to 94.9 % at 500 tokens), from putting the line that defines it first. That rule
 was written on half of the repositories; on the other half recall goes from 78.6 % to 85.0 %.
 
+**Remembering a conversation.** [LoCoMo](https://github.com/snap-research/locomo) has ten
+conversations of 369 to 689 messages over months, with questions and the messages that
+answer them. Share of those messages in a reply of at most N tokens, on the five
+conversations the ranking was not fitted on (775 questions; `bench/memory.py`, no model):
+
+| | 300 | 500 | 1,000 | per question |
+| :--- | ---: | ---: | ---: | ---: |
+| BM25 over messages | 54.2 % | 60.8 % | 66.7 % | 1.2 ms |
+| `ask`, each message a document | 56.4 % | 62.4 % | 71.1 % | 30 ms |
+| **`Memory.recall`** | **67.7 %** | **74.4 %** | **82.1 %** | **0.7 ms** |
+
+On 48 of those questions picked at random, a model that saw only the 500-token reply gave
+the full reference answer to 34, judged by hand. The conversations are about 21,000 tokens
+each. The weak spot is a question whose answer is spread over many messages ("what are his
+hobbies?"). No embedding model was compared.
+
+**Speed.** On 4 CPU cores, words only, median of five:
+
+| | 0.21.0 | now |
+| :--- | ---: | ---: |
+| Answer right after an edit, redis (458k lines) | 8.0 s | 0.31 s |
+| Answer right after an edit, pydantic (180k lines) | 3.6 s | 0.17 s |
+| Next question, redis | 0.53 s | 0.14 s |
+| `remember` with 5,800 messages kept | | 0.2 ms |
+| `recall` over 5,800 and 53,000 messages | | 1.6 ms, 12 ms |
+
+Most of what is left of a file question is asking git and the disk what changed.
+
 Small local models: on 8 Wikipedia articles and 48 questions per model (Qwen2.5 1.5B and
 3B, CPU), sending `context` instead of the whole article kept accuracy within noise
 (McNemar p = 0.39 and 0.65) at 3 to 5 times fewer prompt tokens. The 1.5B never calls a
@@ -270,6 +365,9 @@ new major version, while additions come in minor versions.
   Tools.
 - MCP: the tools and their parameters, the `context` prompt, and `POST /ask`,
   `POST /context` and `GET /health` under `--http`.
+
+The memory (`Memory`, `--memory` and its tools, routes and commands) is new and joins this
+list once it has been through a release.
 
 Everything else (`cogito_estella.mcp.*` internals, the training modules, the index files
 under `.cogito/`) can change in any release.

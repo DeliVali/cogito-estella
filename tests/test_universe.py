@@ -16,7 +16,7 @@ from cogito_estella.mcp.rank import (
 from cogito_estella.mcp.store import GraphStore, TextOnlyExtractor, _parts
 from cogito_estella.mcp.universe import Universe
 
-WORDS = "alpha beta gamma delta parser timeout retry cache index vector paper ledger".split()
+WORDS = ["alpha", "beta", "gamma", "delta", "parser", "timeout", "retry", "cache", "index", "vector", "paper", "ledger"]
 
 
 def sentences(rng, n):

@@ -3,7 +3,9 @@ HTML, optional PDF. Binary files are recognized by content, not by extension."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import zipfile
 from email import message_from_bytes, policy
 from html.parser import HTMLParser
@@ -20,6 +22,7 @@ KEEP_HIDDEN = {".github", ".gitlab", ".circleci", ".devcontainer"}
 # prose is split into sentences; every other text file (code, config) into lines
 PROSE = {".txt", ".md", ".html", ".htm", ".xhtml", ".pdf", ".rst", ".tex", ".org", ".adoc",
          ".docx", ".pptx", ".odt", ".odp", ".epub", ".rtf", ".eml"}
+GIT_WAIT = 20.0                 # seconds; a repository too slow to list is walked instead
 MAX_MEMBER = 50_000_000         # bytes read from one member of an office archive (zip bombs)
 
 
@@ -301,27 +304,88 @@ def _read_file(path: Path) -> str:
     raise ReaderError(f"binary file, not indexed: {path.name}")
 
 
-def _dir_files(path: Path) -> list[Path]:
-    out = []
-    for p in path.rglob("*"):
-        parts = p.relative_to(path).parts
-        if any((x.startswith(".") and x not in KEEP_HIDDEN) or x in SKIP_DIRS for x in parts) \
-                or not p.is_file():
+def _skipped(name: str) -> bool:
+    return (name.startswith(".") and name not in KEEP_HIDDEN) or name in SKIP_DIRS
+
+
+def _git(path: Path, *args: str) -> bytes | None:
+    """stdout of a git command run in `path`; None when it fails or git is not installed.
+    fsmonitor is off because a repository's own config could name a program there."""
+    try:
+        out = subprocess.run(["git", "-C", str(path), "-c", "core.fsmonitor=false", *args],
+                             stdin=subprocess.DEVNULL,     # ours is the MCP wire
+                             capture_output=True, timeout=GIT_WAIT, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def _git_files(path: Path) -> list[Path] | None:
+    """The files under `path` that .gitignore does not exclude. None when git has no say:
+    outside a repository, without git, or when `path` itself is ignored (someone who names
+    an ignored folder wants it read)."""
+    if _git(path, "check-ignore", "-q", ".") is not None:
+        return None
+    listed = _git(path, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    if listed is None:
+        return None
+    out: list[Path] = []
+    for raw in sorted(set(listed.split(b"\0")) - {b""}):
+        rel = Path(os.fsdecode(raw))
+        if any(_skipped(x) for x in rel.parts):
             continue
-        if p.stat().st_size <= MAX_BYTES and _readable(p):
+        p = path / rel
+        if p.is_dir() and not p.is_symlink():      # a submodule or a nested repository; one
+            out.extend(walk_files(p, (p / ".git").exists()))   # never checked out is no repository
+        else:
             out.append(p)
-    return sorted(out)
+    return out
 
 
-def source_names(path: Path) -> list[str]:
+def walk_files(path: Path, gitignore: bool = True) -> list[Path]:
+    """Files a directory walk considers, by name and place alone: nothing is opened."""
+    if gitignore and (listed := _git_files(path)) is not None:
+        return listed
+    out = []
+    for base, dirs, names in os.walk(path):        # pruned: node_modules is never entered
+        dirs[:] = [d for d in dirs if not _skipped(d)]
+        out.extend(Path(base) / n for n in names if not _skipped(n))
+    return out
+
+
+def _dir_files(path: Path, gitignore: bool = True) -> list[Path]:
+    return sorted(p for p in walk_files(path, gitignore) if worth_reading(p))
+
+
+def worth_reading(p: Path) -> bool:
+    """A regular file, small enough for a directory walk, that holds text or a known format."""
+    try:
+        return p.is_file() and p.stat().st_size <= MAX_BYTES and _readable(p)
+    except OSError:                                # gone or unreadable since it was listed
+        return False
+
+
+def source_names(path: Path, gitignore: bool = True) -> list[str]:
     """The source names `iter_sources` would yield for `path`."""
     path = Path(path)
     if path.is_dir():
-        return [p.relative_to(path).as_posix() for p in _dir_files(path)]
+        return [p.relative_to(path).as_posix() for p in _dir_files(path, gitignore)]
     return [str(path)] if path.is_file() and _readable(path) else []
 
 
-def iter_sources(path: Path):
+def read_file(p: Path, name: str) -> tuple[str, str | ReaderError]:
+    """(name, text), or (name, ReaderError): one bad document never stops the others."""
+    try:
+        if not p.is_file():
+            raise ReaderError(f"no such file or directory: {p}")
+        return name, _read_file(p)
+    except ReaderError as exc:
+        return name, exc
+    except OSError as exc:                         # no permission, or gone since it was listed
+        return name, ReaderError(f"cannot read {p.name}: {exc.strerror or exc}")
+
+
+def iter_sources(path: Path, gitignore: bool = True):
     """Yield (source_name, text) or (source_name, ReaderError) per document.
     A directory is walked recursively in sorted order, names relative to it;
     a single file (or a missing path) yields under its full path. Every
@@ -329,20 +393,16 @@ def iter_sources(path: Path):
     including an unsupported suffix or a missing path on a single-file call."""
     path = Path(path)
     if path.is_dir():
-        for p in _dir_files(path):
-            name = p.relative_to(path).as_posix()
-            try:
-                yield name, _read_file(p)
-            except ReaderError as exc:
-                yield name, exc
+        for p in _dir_files(path, gitignore):
+            yield read_file(p, p.relative_to(path).as_posix())
         return
-    name = str(path)
-    try:
-        if not path.is_file():
-            raise ReaderError(f"no such file or directory: {path}")
-        yield name, _read_file(path)
-    except ReaderError as exc:
-        yield name, exc
+    yield read_file(path, str(path))
+
+
+def verbatim(name: str) -> bool:
+    """True when the indexed text is the file itself, so its line numbers are the file's."""
+    suffix = Path(name).suffix.lower()
+    return suffix not in OFFICE and suffix not in {".pdf", ".html", ".htm", ".xhtml"}
 
 
 def read_source(path: Path) -> list[tuple[str, str]]:

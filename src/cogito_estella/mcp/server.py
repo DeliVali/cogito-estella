@@ -15,8 +15,8 @@ from pathlib import Path
 from cogito_estella.encoders import ENCODERS, EncoderMismatch, encoder_revision
 from cogito_estella.mcp.readers import source_names
 from cogito_estella.mcp.store import ASK_SCORERS, SCORER_ALIASES, GraphStore, TextOnlyExtractor
-from cogito_estella.mcp.vectors import lite_factory
 from cogito_estella.mcp.tokens import ntok
+from cogito_estella.mcp.vectors import lite_factory
 from cogito_estella.mcp.weights import WeightsError, ensure_spacy_model, resolve
 
 INSTRUCTIONS = ("Knowledge-graph memory over documents. `ingest` a file, directory or text "
@@ -160,7 +160,20 @@ class Tools:
             return "still indexing the documents; call again in a minute"
         if self._index_error:
             return f"the documents could not be indexed ({self._index_error})"
+        self._refresh()
         return None
+
+    def _refresh(self) -> None:
+        """The files may have changed since the last call, often by the caller's own edits.
+        A check that fails leaves the index as it was: an older answer beats none."""
+        try:
+            changed = self.store.refresh()
+        except Exception as exc:                   # noqa: BLE001 - never lose a reply to it
+            print(f"cogito-mcp: could not check the files for changes ({exc})", file=sys.stderr)
+            return
+        if changed:
+            print(f"cogito-mcp: {changed} changed document{'' if changed == 1 else 's'} "
+                  "read again", file=sys.stderr)
 
     # -- tools -------------------------------------------------------------------------
     def ask(self, question: str, budget: int | None = None, use_dense: bool = False,
@@ -458,6 +471,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="lite without the multilingual sentence vectors: no model download, "
                          "indexing about 10x faster, questions only match their own language "
                          "(also COGITO_VECTORS=0)")
+    ap.add_argument("--no-gitignore", dest="gitignore", action="store_false",
+                    help="also index the files that .gitignore excludes (a PATH that is itself "
+                         "ignored is always indexed)")
     ap.add_argument("--http", metavar="[HOST:]PORT",
                     help="serve over HTTP instead of stdio, for any client that cannot spawn "
                          "a process: MCP at /mcp, plus POST /ask and /context with "
@@ -563,7 +579,8 @@ def main(argv=None) -> None:
         else (lambda: build_extractor(weights, ns))
     has_torch = importlib.util.find_spec("torch") is not None
     store = GraphStore(extractor_factory=factory, path=ns.dir / "graph.json",
-                       full_factory=full_factory if ns.lite and has_torch else None)
+                       full_factory=full_factory if ns.lite and has_torch else None,
+                       gitignore=ns.gitignore)
     store.load()
     # Explicit legacy checkpoints resolve their own encoder inside the extractor, which
     # is built lazily: name it there rather than guessing the default here.
@@ -576,7 +593,7 @@ def main(argv=None) -> None:
           + space, file=sys.stderr)
     tools = Tools(store, ns.profile, ns.budget)
     paths = ns.ingest or []
-    corpus = sorted(set(store.docs) | {n for p in paths for n in source_names(p)})
+    corpus = sorted(set(store.docs) | {n for p in paths for n in source_names(p, ns.gitignore)})
     try:
         server = build_server(store, tools, corpus, indexed_at_startup=bool(paths))
         if ns.http:

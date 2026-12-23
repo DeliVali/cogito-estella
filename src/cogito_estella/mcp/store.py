@@ -17,8 +17,17 @@ from pathlib import Path
 
 import numpy as np
 
+from cogito_estella.mcp.definitions import asked_names, definition_lines
 from cogito_estella.mcp.rank import LexicalScorer, SonarScorer, rank, singular_forms, tokenize
-from cogito_estella.mcp.readers import is_prose
+from cogito_estella.mcp.readers import (
+    ReaderError,
+    _dir_files,
+    is_prose,
+    read_file,
+    verbatim,
+    walk_files,
+    worth_reading,
+)
 from cogito_estella.mcp.rerank import (
     FeatureContext,
     bigrams,
@@ -54,6 +63,7 @@ _ABBREV_END = re.compile(r"(?:\bet al|\be\.g|\bi\.e|\bFig|\bTab|\bEq|\bvs|\bcf|\
 VECTORS_ALONE_MAX = 0.29       # a reply the words did not find is never above LOW_CONFIDENCE
 VECTOR_ONLY_BELOW = 0.5        # share of question words in the corpus under which vectors rank alone
 LOW_CONFIDENCE = 0.3            # learned p= under which the reply probably misses the answer
+REFRESH_FAST = 0.5              # a slower check of the files runs a tenth of the time at most
 ASK_STYLES = ("full", "compact")
 # compact replies speak plain language at the point of use: a small model follows a line
 # placed next to the evidence, not a policy buried in a tool description
@@ -258,6 +268,13 @@ class _AskSnapshot:
     cover: str
     doc_sents: dict
     sections: dict = None       # source -> heading path per sentence (absent on old graphs)
+    lines: dict = None          # source -> file line per code line
+
+    def number(self, key) -> str:
+        """`12: ` in front of a code line, or nothing where the line is not known."""
+        src, si = key
+        at = (self.lines or {}).get(src) or ()
+        return f"{at[si]}: " if si < len(at) else ""
 
     def section(self, key) -> str:
         src, si = key
@@ -308,6 +325,19 @@ def _sections(source: str, text: str, offsets: list[int]) -> list[str]:
     return section_paths(text, offsets) if is_prose(source) else [""] * len(offsets)
 
 
+def _line_numbers(source: str, text: str, offsets: list[int]) -> list[int]:
+    """The file line each code line sits on, so an agent can open or edit it there. Empty
+    for prose (a heading path places it better) and for converted formats."""
+    if is_prose(source) or not verbatim(source):
+        return []
+    out, line, pos = [], 1, 0
+    for o in offsets:
+        line += text.count("\n", pos, o)
+        pos = o
+        out.append(line)
+    return out
+
+
 def _code_terms(line: str, path: str) -> str:
     """What a code line is searched by: its text, its identifiers split at camelCase and
     snake_case boundaries (`timeoutSeconds` -> timeout seconds) and its file path words."""
@@ -333,9 +363,27 @@ def _pull_up_successors(scores, keys):
     return out
 
 
+def _file_key(p: Path) -> str:
+    """One name per file, whatever the way it was reached."""
+    return os.path.abspath(p)
+
+
+def _stat(p: Path) -> list[int] | None:
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return [st.st_mtime_ns, st.st_size]
+
+
 class GraphStore:
     def __init__(self, extractor=None, extractor_factory=None, path: Path | None = None,
-                 full_factory=None):
+                 full_factory=None, gitignore: bool = True):
+        self.gitignore = gitignore
+        self.roots: list[Path] = []                # what `refresh` keeps up to date
+        self._unread: dict[str, list[int]] = {}    # path -> stat of a file that gave no text
+        self._refreshed = 0.0                      # when the last check ended, and its cost
+        self._refresh_cost = 0.0
         self._ex = extractor
         self._factory = extractor_factory
         self._full_factory = full_factory          # loaded once by use_full(), then kept
@@ -401,8 +449,14 @@ class GraphStore:
             for s in lite_docs:
                 # a file is read again so the full model splits it with its own scanner,
                 # exactly as a full index would; raw text keeps its stored sentences
-                if not (Path(s).is_file() and self.ingest_path(Path(s), save=False)
-                        and not self.docs[s].get("lite")):
+                p = Path(self.docs[s].get("path") or s)
+                if p.is_file():
+                    text = read_file(p, s)[1]
+                    if not isinstance(text, ReaderError) and text.strip():
+                        where = {k: self.docs[s][k] for k in ("path", "stat") if k in self.docs[s]}
+                        self.ingest_text(text, s, save=False)
+                        self.docs[s].update(where)
+                if self.docs[s].get("lite"):
                     self._reextract(s)
             if lite_docs:
                 self.save()
@@ -476,6 +530,8 @@ class GraphStore:
                         text, [o for _, o in prev["sents"]])   # extraction runs again
                     if save:
                         self.save()
+                if "lines" not in prev:            # indexed before line numbers existed
+                    prev["lines"] = _line_numbers(source, text, [o for _, o in prev["sents"]])
                 if (self._ex is not None or self._factory is not None) and source not in \
                         self.emb and is_prose(source) and getattr(self.extractor, "vectors", False):      # indexed before vectors: add them once
                     self._embed_source(self.extractor, source, [t for t, _ in prev["sents"]])
@@ -510,7 +566,8 @@ class GraphStore:
                     n_new += 1
             raw = ntok(text)
             self.docs[source] = {"sha256": digest, "tokens": raw, "sentences": len(sents),
-                                 "sents": sents, "sections": _sections(source, text, offsets)}
+                                 "sents": sents, "sections": _sections(source, text, offsets),
+                                 "lines": _line_numbers(source, text, offsets)}
             if getattr(ex, "lite", False):
                 self.docs[source]["lite"] = True
             if prose:
@@ -527,23 +584,100 @@ class GraphStore:
     def ingest_path(self, path: str | Path, save: bool = True) -> list[IngestResult | str]:
         """Ingest a file or directory; one IngestResult per document, or an
         error line `source=<name> error=<message>` (unreadable or empty).
-        Saves once at the end, not once per document."""
-        from cogito_estella.mcp.readers import ReaderError, iter_sources
-        out: list[IngestResult | str] = []
+        Saves once at the end, not once per document. The path is remembered, and
+        `refresh` keeps it up to date from then on."""
+        root = Path(path)
         with self._lock:
-            for name, item in iter_sources(Path(path)):
-                if isinstance(item, ReaderError):
-                    out.append(f"source={name} error={item}")
-                elif not item.strip():
-                    out.append(f"source={name} error=empty document")
-                else:
-                    out.append(self.ingest_text(item, name, save=False))
+            files = _dir_files(root, self.gitignore) if root.is_dir() else [root]
+            out = [self._ingest_file(root, p) for p in files]
             if not out:
                 out.append(f"source={path} error=no supported documents "
                            "(text files, html, pdf)")
+            if root.exists() and root.resolve() not in [r.resolve() for r in self.roots]:
+                self.roots.append(root)
             if save:
                 self.save()
         return out
+
+    def _ingest_file(self, root: Path, p: Path) -> IngestResult | str:
+        name, item = read_file(p, self._source_name(root, p))
+        key, stat = _file_key(p), _stat(p)
+        if isinstance(item, ReaderError) or not item.strip():
+            if stat:
+                self._unread[key] = stat
+            if name in self.docs and self.docs[name].get("path") == key:
+                self.drop_source(name)             # it had text and no longer does
+                self._invalidate_index()
+                self._sync_raw_tokens()
+            return f"source={name} error={item if isinstance(item, ReaderError) else 'empty document'}"
+        result = self.ingest_text(item, name, save=False)
+        self.docs[name].update(path=key, stat=stat)
+        return result
+
+    def _source_name(self, root: Path, p: Path) -> str:
+        """A file's name in replies: relative to the folder it was indexed from. Two folders
+        can hold the same relative name (`README.md`, `__init__.py`); the second one keeps
+        its folder in front instead of replacing the first."""
+        if not root.is_dir():
+            return str(p)
+        rel, key = p.relative_to(root).as_posix(), _file_key(p)
+        for name in (rel, f"{root.resolve().name}/{rel}"):
+            other = self.docs.get(name, {}).get("path")
+            if other is None or other == key or not Path(other).exists():
+                return name
+        return str(p)
+
+    def refresh(self) -> int:
+        """Bring the index up to the files as they are now: changed and new files are read
+        again, deleted ones leave. Returns how many documents changed.
+
+        An agent asks between its own edits, and an index read once at startup would answer
+        with the lines it has just replaced. Only names, sizes and times are compared, so an
+        unchanged tree costs a directory listing; where even that is slow (over
+        REFRESH_FAST seconds) it runs for at most a tenth of the time."""
+        t0 = time.monotonic()
+        if not self.roots or (self._refresh_cost > REFRESH_FAST
+                              and t0 - self._refreshed < 10 * self._refresh_cost):
+            return 0
+        with self._lock:
+            changed, seen = 0, set()
+            by_path = {d["path"]: src for src, d in self.docs.items() if d.get("path")}
+            folders = [r for r in self.roots if r.is_dir()]
+            files = [r for r in self.roots if r not in folders and r.parent.is_dir()]
+            listed = [(r, p, True) for r in folders for p in walk_files(r, self.gitignore)]
+            for root, p, walked in listed + [(r, r, False) for r in files]:
+                key, stat = _file_key(p), _stat(p)
+                if stat is None or key in seen:
+                    continue
+                src = by_path.get(key)
+                if stat in (self._unread.get(key), src and self.docs[src].get("stat")):
+                    seen.add(key)
+                elif walked and not worth_reading(p):
+                    self._unread[key] = stat       # binary or too large: looked at once
+                    if src is None:                # else it was text before, and leaves below
+                        seen.add(key)
+                else:
+                    seen.add(key)
+                    before = self.docs[src]["sha256"] if src else None
+                    result = self._ingest_file(root, p)
+                    after = None if isinstance(result, str) else \
+                        self.docs[result.source]["sha256"]
+                    changed += after != before
+            # a folder that is gone altogether is an unmounted disk, not a deletion
+            inside = tuple(_file_key(r) + os.sep for r in folders)
+            single = {_file_key(r) for r in files}
+            for key, src in by_path.items():
+                if key not in seen and (key in single or key.startswith(inside)) \
+                        and self.docs.get(src, {}).get("path") == key:
+                    self.drop_source(src)
+                    changed += 1
+            if changed:
+                self._invalidate_index()
+                self._sync_raw_tokens()
+                self.save()
+        self._refreshed = time.monotonic()
+        self._refresh_cost = 0.0 if changed else self._refreshed - t0
+        return changed
 
     def _add_edge(self, rec: dict) -> None:
         self.edges[rec["id"]] = rec
@@ -855,6 +989,10 @@ class GraphStore:
             self._drop_foreign_embeddings(self.extractor)
         lex, snap, edges = self._ask_snapshot(question, dense=requested != "lexical")
         scores, name, conf = self._score_sentences(question, lex, snap, requested, budget)
+        if requested == "learned":
+            scores, defined = self._definitions_first(question, scores, snap)
+            if defined and conf is not None and len(question.split()) == 1:
+                conf = max(conf, LOW_CONFIDENCE)   # a bare name asks for its definition
         scores = _pull_up_successors(scores, snap.keys)
         if not snap.ents and not any(s > 0 for s in scores):
             return (COMPACT_NONE if style == "compact" else f"no material for '{question}'"), None
@@ -871,6 +1009,21 @@ class GraphStore:
         body = [head, *self._fact_lines(edges, head, int(budget * FACT_SHARE))]
         sents = self._sentence_lines(snap.texts, snap.keys, scores, body, budget)
         return "\n".join(body + (["--"] + sents if sents else [])), conf
+
+    @staticmethod
+    def _definitions_first(question, scores, snap):
+        """(scores, whether any was found) with the lines that define a name in the question
+        above every other line. 1,251 public questions over 63 repositories (Semble's), first
+        version, designed on half of the repositories: see the README for both halves."""
+        names = asked_names(question)
+        if not names:
+            return scores, False
+        first = definition_lines(names, snap.texts, [k[0] for k in snap.keys],
+                                 lambda src: not is_prose(src))
+        out, top = list(scores), max(scores, default=0.0)
+        for r, i in enumerate(first):
+            out[i] = top + 1.0 + (len(first) - r)
+        return out, bool(first)
 
     def _whole_corpus(self, snap, budget) -> str | None:
         """Every sentence in document order when the whole corpus fits the budget, else None.
@@ -909,7 +1062,8 @@ class GraphStore:
             snap = _AskSnapshot(texts=texts, keys=keys, ents=ents, boost=boost, mat=mat,
                                 mask=mask, cover=self._embedded_note(),
                                 doc_sents={src: d["sentences"] for src, d in self.docs.items()},
-                                sections={src: d.get("sections") for src, d in self.docs.items()})
+                                sections={src: d.get("sections") for src, d in self.docs.items()},
+                                lines={src: d.get("lines") for src, d in self.docs.items()})
         return lex, snap, edges
 
     def _embedded_note(self) -> str:
@@ -1186,7 +1340,7 @@ class GraphStore:
                 continue
             src = item[1]
             lines.append(f"[{src}]")
-            lines.extend(f"  {' '.join(snap.texts[i].split())}"
+            lines.extend(f"  {snap.number(snap.keys[i])}{' '.join(snap.texts[i].split())}"
                          for i in sorted(groups[src], key=lambda i: snap.keys[i][1]))
         return lines
 

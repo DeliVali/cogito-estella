@@ -4,12 +4,12 @@
   "title": "Cogito Estella",
   "description": "Returns only the lines that answer a question, from code, PDF, Word, Excel and PowerPoint.",
   "repository": {"url": "https://github.com/DeliVali/cogito-estella", "source": "github"},
-  "version": "0.21.0",
+  "version": "0.22.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "cogito-estella",
-      "version": "0.21.0",
+      "version": "0.22.0",
       "runtimeHint": "uvx",
       "transport": {"type": "stdio"},
       "packageArguments": [

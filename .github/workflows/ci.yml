@@ -47,4 +47,4 @@ jobs:
       - name: The base install has no torch
         run: python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('torch') is not None)"
       - name: Lite path, setup, and a real server answering over MCP
-        run: python -m pytest tests/test_mcp_rank.py tests/test_setup.py -q
+        run: python -m pytest tests/test_mcp_rank.py tests/test_universe.py tests/test_memory.py tests/test_setup.py -q

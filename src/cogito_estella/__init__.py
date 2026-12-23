@@ -1,4 +1,4 @@
-__version__ = "0.21.0"
+__version__ = "0.22.0"
 
 
 def __getattr__(name):
@@ -6,4 +6,7 @@ def __getattr__(name):
     if name == "Estella":
         from cogito_estella.estella import Estella
         return Estella
+    if name == "Memory":
+        from cogito_estella.memory import Memory
+        return Memory
     raise AttributeError(name)

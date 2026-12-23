@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from array import array
 from collections.abc import Iterable, Sequence
 
 import numpy as np
@@ -63,7 +64,7 @@ _FOLD_BELOW = 0            # accents are kept: folding them cost Vietnamese and 
 
 def _unspaced(ch: str) -> bool:
     o = ord(ch)
-    return any(lo <= o <= hi for lo, hi in _UNSPACED)
+    return o >= _UNSPACED[0][0] and any(lo <= o <= hi for lo, hi in _UNSPACED)
 
 
 def _words(text: str) -> list[str]:
@@ -111,32 +112,94 @@ def _words(text: str) -> list[str]:
     return [unicodedata.normalize("NFC", w) for w in out if w]
 
 
+class _Memo(dict):
+    """A dict that computes a missing value once. A corpus repeats its words: looking the
+    canonical form up is several times faster than deriving it, and indexing is mostly that."""
+
+    LIMIT = 400_000                 # entries; hashes and ids must not fill the memory
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def __missing__(self, key):
+        if len(self) >= self.LIMIT:
+            self.clear()
+        value = self[key] = self._fn(key)
+        return value
+
+
+def _content(raw: str) -> str:
+    """The token of one lowercase word, or "" for a function word."""
+    tok = "" if raw in STOPWORDS else singular(raw)
+    return "" if tok in STOPWORDS else tok
+
+
+_CONTENT = _Memo(_content)
+
+
+def _inflected(chunk: str) -> tuple[str, ...]:
+    """The tokens of a piece of text without spaces, any script. A short prefix stands in
+    for a stem: inflected and compound words still meet (XQuAD: +2-9 pts)."""
+    return tuple(t for w in _words(chunk)
+                 for x in ((w, w[:PREFIX]) if len(w) > PREFIX + 1 else (w,))
+                 if (t := _CONTENT[x]))
+
+
+_INFLECTED = _Memo(_inflected)
+_CHUNK_MEMO = 40                # characters; a longer run without spaces is not seen twice
+
+
 def tokenize(text: str) -> list[str]:
     """Lowercase content words, singularized; function words dropped. ASCII text takes
     the original path unchanged; any other text is split by `_words`."""
-    out: list[str] = []
     if text.isascii():
-        raws = _WORD.findall(text.lower())
-    else:                       # a short prefix stands in for a stem: inflected and
-        raws = [x for w in _words(text)          # compound words still meet (XQuAD:
-                for x in ((w, w[:PREFIX]) if len(w) > PREFIX + 1 else (w,))]  # +2-9 pts)
-    for raw in raws:
-        if raw in STOPWORDS:
-            continue
-        tok = singular(raw)
-        if tok in STOPWORDS:
-            continue
-        out.append(tok)
-    return out
+        return [t for t in map(_CONTENT.__getitem__, _WORD.findall(text.lower())) if t]
+    return [t for c in text.split()
+            for t in (_INFLECTED[c] if len(c) <= _CHUNK_MEMO else _inflected(c))]
+
+
+_CODE_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-]*")
+_CAMEL = re.compile(r"([a-z0-9])([A-Z])")
+_NOT_ALNUM = re.compile(r"[^A-Za-z0-9]+")
+
+
+def code_terms(line: str, path: str) -> str:
+    """What a code line is searched by: its text, its identifiers split at camelCase and
+    snake_case boundaries (`timeoutSeconds` -> timeout seconds) and its file path words."""
+    parts = _CAMEL.sub(r"\1 \2", line)
+    return f"{line} {_NOT_ALNUM.sub(' ', parts)} {_NOT_ALNUM.sub(' ', path)}"
+
+
+_CODE_TOKENS = _Memo(lambda word: frozenset(tokenize(code_terms(word, ""))))
+
+
+def code_token_sets(lines: Sequence[str], path: str) -> list[set[str]]:
+    """`set(tokenize(code_terms(line, path)))` for every line of one file, word by word."""
+    where = frozenset(tokenize(_NOT_ALNUM.sub(" ", path)))
+    return [where.union(*map(_CODE_TOKENS.__getitem__, _CODE_WORD.findall(line)))
+            if line.isascii() else set(tokenize(code_terms(line, path))) for line in lines]
 
 
 def rank(scores: Sequence[float], k: int | None = None) -> list[int]:
     """Indices by score descending; ties keep sentence order."""
-    order = sorted(range(len(scores)), key=lambda i: (-float(scores[i]), i))
-    return order if k is None else order[:k]
+    order = np.argsort(-np.asarray(scores, dtype=float), kind="stable")
+    return (order if k is None else order[:k]).tolist()
 
 
-def _boost(scores: list[float], indices: Iterable[int] | None) -> list[float]:
+def rank_positive(scores, k: int | None = None) -> list[int]:
+    """`rank` over the entries above zero. A question touches a small part of a large
+    corpus, and only that part is worth sorting."""
+    scores = np.asarray(scores, dtype=float)
+    hit = np.flatnonzero(scores > 0)
+    if k is not None and hit.size > 4 * k:         # everything that ties with the k-th stays
+        kth = np.partition(scores[hit], hit.size - k)[hit.size - k]
+        hit = hit[scores[hit] >= kth]
+    order = hit[np.argsort(-scores[hit], kind="stable")]
+    return (order if k is None else order[:k]).tolist()
+
+
+def _boost(scores, indices: Iterable[int] | None):
     for i in set(indices or ()):
         if 0 <= i < len(scores):
             scores[i] += PROVENANCE_BONUS
@@ -144,28 +207,92 @@ def _boost(scores: list[float], indices: Iterable[int] | None) -> list[float]:
 
 
 class LexicalScorer:
-    """IDF-weighted question/sentence token overlap, normalized by the question's own IDF mass."""
+    """IDF-weighted question/sentence token overlap, normalized by the question's own IDF mass.
 
-    def __init__(self, sentences: Sequence[str]) -> None:
-        self.sets = [set(tokenize(s)) for s in sentences]
-        self.n = len(self.sets)
-        df: dict[str, int] = {}
-        for toks in self.sets:
+    An inverted index: a question reads only the rows its words occur in, and sentences come
+    and go without the rest being read again. Rows keep the order they were added in; the
+    scores skip the retired ones."""
+
+    def __init__(self, sentences: Sequence[str] = ()) -> None:
+        self._rows: dict[str, array] = {}          # token -> slots of the sentences holding it
+        self._alive = np.zeros(0, dtype=bool)      # slot -> still in the corpus
+        self.df: dict[str, int] = {}
+        self.n = 0
+        if len(sentences):
+            self.add([set(tokenize(s)) for s in sentences])
+
+    @property
+    def slots(self) -> int:
+        return self._alive.size
+
+    @property
+    def alive(self) -> np.ndarray:
+        """Whether each slot is still in the corpus."""
+        return self._alive
+
+    def add(self, token_sets: Sequence[Iterable[str]]) -> int:
+        """Append sentences given as token sets; returns the slot of the first one."""
+        first, rows, df = self._alive.size, self._rows, self.df
+        for slot, toks in enumerate(token_sets, start=first):
             for t in toks:
-                df[t] = df.get(t, 0) + 1
-        self.df = df
-        self.default_idf = math.log(self.n + 1) + 1        # df = 0
-        self.idf = {t: math.log((self.n + 1) / (d + 1)) + 1 for t, d in df.items()}
+                have = rows.get(t)
+                if have is None:
+                    rows[t] = array("i", (slot,))
+                    df[t] = 1
+                else:
+                    have.append(slot)
+                    df[t] += 1
+        self._alive = np.concatenate([self._alive, np.ones(len(token_sets), dtype=bool)])
+        self.n += len(token_sets)
+        return first
+
+    def retire(self, first: int, token_sets: Sequence[Iterable[str]]) -> None:
+        """Take out the sentences added at `first`; `token_sets` are the ones they came with."""
+        self._alive[first:first + len(token_sets)] = False
+        self.n -= len(token_sets)
+        for toks in token_sets:
+            for t in toks:
+                self.df[t] -= 1
+
+    @property
+    def idf(self) -> dict[str, float]:
+        return {t: self.idf_of(t) for t, d in self.df.items() if d}
 
     def idf_of(self, token: str) -> float:
-        return self.idf.get(token, self.default_idf)
+        d = self.df.get(token, 0)
+        return math.log((self.n + 1) / (d + 1)) + 1
+
+    def scores(self, question: str, boost: Iterable[int] | None = None) -> np.ndarray:
+        """One score per sentence, in corpus order."""
+        q = dict.fromkeys(tokenize(question), 1.0)         # a repeated token weighs once
+        denom = sum(self.idf_of(t) for t in q)
+        out = self.weigh(q) / denom if denom > 0 else np.zeros(self._alive.size)
+        if self.n != out.size:
+            out = out[self._alive]
+        return _boost(out, boost)
+
+    def weigh(self, tokens: dict[str, float]) -> np.ndarray:
+        """The weighted IDF of the tokens each slot holds, retired slots included."""
+        out = np.zeros(self._alive.size)
+        for t, weight in tokens.items():
+            rows = self._rows.get(t)
+            if rows is not None:                   # a copy: a held buffer blocks the next add
+                out[np.array(rows, dtype=np.intp)] += weight * self.idf_of(t)
+        return out
 
     def score(self, question: str, boost: Iterable[int] | None = None) -> list[float]:
-        q = list(dict.fromkeys(tokenize(question)))        # a repeated token weighs once
-        denom = sum(self.idf_of(t) for t in q)
-        if denom <= 0:
-            return _boost([0.0] * self.n, boost)
-        return _boost([sum(self.idf_of(t) for t in q if t in s) / denom for s in self.sets], boost)
+        return self.scores(question, boost).tolist()
+
+    def holding(self, tokens: Iterable[str]) -> np.ndarray:
+        """Rows, in corpus order, whose sentence has every one of `tokens`."""
+        found = None
+        for t in tokens:
+            rows = np.array(self._rows.get(t, ()), dtype=np.intp)
+            found = rows if found is None else np.intersect1d(found, rows)
+        if found is None:
+            return np.arange(self.n)
+        found = found[self._alive[found]]
+        return found if self.n == self._alive.size else (np.cumsum(self._alive) - 1)[found]
 
 
 class SonarScorer:

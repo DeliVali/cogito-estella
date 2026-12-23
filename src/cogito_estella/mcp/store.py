@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -18,7 +19,15 @@ from pathlib import Path
 import numpy as np
 
 from cogito_estella.mcp.definitions import asked_names, definition_lines
-from cogito_estella.mcp.rank import LexicalScorer, SonarScorer, rank, singular_forms, tokenize
+from cogito_estella.mcp.rank import (
+    LexicalScorer,
+    SonarScorer,
+    code_token_sets,
+    rank,
+    rank_positive,
+    singular_forms,
+    tokenize,
+)
 from cogito_estella.mcp.readers import (
     ReaderError,
     _dir_files,
@@ -37,8 +46,10 @@ from cogito_estella.mcp.rerank import (
     load_default,
 )
 from cogito_estella.mcp.tokens import Ledger, ntok
+from cogito_estella.mcp.universe import Universe
 
 BATCH = 64
+SPACY_MAX = 900_000             # characters handed to spaCy at once; it refuses a million
 DIVIDER = "~ class-only, verify with provenance:"
 FACT_SHARE = 0.4                # of `ask`'s budget; the sentences take the rest
 ASK_BUDGET = 600                # default token budget of one `ask`
@@ -63,6 +74,7 @@ _ABBREV_END = re.compile(r"(?:\bet al|\be\.g|\bi\.e|\bFig|\bTab|\bEq|\bvs|\bcf|\
 VECTORS_ALONE_MAX = 0.29       # a reply the words did not find is never above LOW_CONFIDENCE
 VECTOR_ONLY_BELOW = 0.5        # share of question words in the corpus under which vectors rank alone
 LOW_CONFIDENCE = 0.3            # learned p= under which the reply probably misses the answer
+SAVE_SPACING = 20              # a refresh writes the index at most this share of the time (1/20)
 REFRESH_FAST = 0.5              # a slower check of the files runs a tenth of the time at most
 ASK_STYLES = ("full", "compact")
 # compact replies speak plain language at the point of use: a small model follows a line
@@ -170,6 +182,18 @@ def _chunks(sentence: str) -> list[str]:
     return out
 
 
+def _parts(text: str) -> list[str]:
+    """`text` cut at line ends into pieces spaCy accepts: it refuses over a million
+    characters, and one long manual would leave a whole folder without an index."""
+    out, start = [], 0
+    while len(text) - start > SPACY_MAX:
+        cut = text.rfind("\n", start, start + SPACY_MAX) + 1
+        cut = cut if cut > start else start + SPACY_MAX
+        out.append(text[start:cut])
+        start = cut
+    return [*out, text[start:]]
+
+
 def _full_line(src: str, si: int, text: str) -> str:
     return f'{src} s{si}: "{text}"'
 
@@ -263,22 +287,23 @@ class _AskSnapshot:
     keys: list
     ents: list
     boost: set
-    mat: object
-    mask: object
+    lexical: np.ndarray         # the words' score per sentence, read with the rest
+    starts: dict                # source -> its first row
+    docs: dict                  # source -> what the store holds for it
+    mat: object                 # vectors of the embedded sentences only
+    rows: object                # their rows
+    mask: object                # whether each sentence has a vector
     cover: str
-    doc_sents: dict
-    sections: dict = None       # source -> heading path per sentence (absent on old graphs)
-    lines: dict = None          # source -> file line per code line
 
     def number(self, key) -> str:
         """`12: ` in front of a code line, or nothing where the line is not known."""
         src, si = key
-        at = (self.lines or {}).get(src) or ()
+        at = self.docs.get(src, {}).get("lines") or ()
         return f"{at[si]}: " if si < len(at) else ""
 
     def section(self, key) -> str:
         src, si = key
-        paths = (self.sections or {}).get(src) or ()
+        paths = self.docs.get(src, {}).get("sections") or ()    # absent on old graphs
         return shown_section(paths[si]) if si < len(paths) else ""
 
     def compact(self, i: int) -> str:
@@ -287,7 +312,7 @@ class _AskSnapshot:
     def rel_pos(self, key) -> float:
         """Where a sentence sits in its own document, 0 at the head and 1 at the tail."""
         src, si = key
-        return si / max(self.doc_sents.get(src, 1) - 1, 1)
+        return si / max(self.docs.get(src, {}).get("sentences", 1) - 1, 1)
 
 
 def _line_source(line: str) -> str:
@@ -338,27 +363,25 @@ def _line_numbers(source: str, text: str, offsets: list[int]) -> list[int]:
     return out
 
 
-def _code_terms(line: str, path: str) -> str:
-    """What a code line is searched by: its text, its identifiers split at camelCase and
-    snake_case boundaries (`timeoutSeconds` -> timeout seconds) and its file path words."""
-    parts = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", line)
-    return f"{line} {re.sub(r'[^A-Za-z0-9]+', ' ', parts)} {re.sub(r'[^A-Za-z0-9]+', ' ', path)}"
+def _token_sets(source: str, texts: list[str]) -> list:
+    """The words each sentence is found by. A code line rarely names its file ("which port
+    does the Dockerfile expose?"): its path words count as its own for matching, never for
+    display."""
+    return [set(tokenize(t)) for t in texts] if is_prose(source) \
+        else code_token_sets(texts, source)
 
 
-def _pull_up_successors(scores, keys):
+def _pull_up_successors(scores: np.ndarray, snap) -> np.ndarray:
     """The sentence after each of the best ones scores just below it: an answer often sits in
     the next sentence, which opens with a pronoun and shares no word with the question."""
-    top = sorted(range(len(scores)), key=lambda i: -scores[i])[:NEIGHBOR_TOP]
-    where = {k: i for i, k in enumerate(keys)}
-    out = list(scores)
-    for i in top:
-        if scores[i] <= 0:
-            break
+    out = scores.copy()
+    for i in rank_positive(scores, NEIGHBOR_TOP):
+        src, si = snap.keys[i]
         # a code line is often a comment or a name whose value sits on the next lines
-        reach = 1 if is_prose(keys[i][0]) else CODE_NEIGHBORS
+        reach = 1 if is_prose(src) else CODE_NEIGHBORS
         for d in range(1, reach + 1):
-            j = where.get((keys[i][0], keys[i][1] + d))
-            if j is not None:
+            j = i + d
+            if j < len(snap.keys) and snap.keys[j] == (src, si + d):
                 out[j] = max(out[j], NEIGHBOR_WEIGHT ** d * scores[i])
     return out
 
@@ -384,6 +407,9 @@ class GraphStore:
         self._unread: dict[str, list[int]] = {}    # path -> stat of a file that gave no text
         self._refreshed = 0.0                      # when the last check ended, and its cost
         self._refresh_cost = 0.0
+        self._saved = -math.inf                    # when the index was last written, its cost,
+        self._save_cost = 0.0                      # and whether a refresh changed it since
+        self._unsaved = False
         self._ex = extractor
         self._factory = extractor_factory
         self._full_factory = full_factory          # loaded once by use_full(), then kept
@@ -393,8 +419,8 @@ class GraphStore:
         self.adj: dict[str, list[int]] = defaultdict(list)
         self.docs: dict[str, dict] = {}
         self.emb: dict[str, np.ndarray] = {}       # source -> [n_sents, D] float16, normalized
-        self._sindex: tuple | None = None          # flat sentence universe, rebuilt on change
-        self._lex: LexicalScorer | None = None     # IDF over that universe, rebuilt with it
+        self._universe = Universe(_token_sets)     # flat sentences and their word index
+        self._stale = True                         # the documents moved on without it
         self._avgdl: float | None = None           # mean sentence length of that universe
         self._emb_warned = False
         self._emb_keep_warned = False
@@ -500,7 +526,7 @@ class GraphStore:
             return out
         with _quiet():                             # the first scan may load spaCy
             nlp = self.extractor._scanner()
-        sents = ([s.text.strip() for s in nlp(text).sents] if nlp
+        sents = ([s.text.strip() for part in _parts(text) for s in nlp(part).sents] if nlp
                  else [s.strip() for s in re.split(r"(?<=[.!?])\s+", text)])
         if getattr(self.extractor, "lite", False):     # Thai and similar end sentences
             sents = [c for s in sents for c in _chunks(s)]   # with a space, not a stop
@@ -674,6 +700,10 @@ class GraphStore:
             if changed:
                 self._invalidate_index()
                 self._sync_raw_tokens()
+                self._unsaved = True
+            # the whole index is one file: written after every edit it would cost more than
+            # the edit. What a crash loses is only read again, from the files' own times
+            if self._unsaved and time.monotonic() - self._saved >= SAVE_SPACING * self._save_cost:
                 self.save()
         self._refreshed = time.monotonic()
         self._refresh_cost = 0.0 if changed else self._refreshed - t0
@@ -756,50 +786,31 @@ class GraphStore:
         return ""
 
     def _invalidate_index(self) -> None:
-        """The sentence universe changed: index, IDF scorer and length normalizer are stale."""
-        self._sindex = None
-        self._lex = None
+        """The documents changed: the next question brings the sentence universe up to them."""
+        self._stale = True
         self._avgdl = None
 
+    def _synced(self) -> Universe:
+        """The sentence universe as the documents are now; only what changed is read."""
+        with self._lock:
+            if self._stale:
+                self._universe.sync(self.docs)
+                self._stale = False
+            return self._universe
+
+    def warm(self) -> None:
+        """Build what the first question would otherwise wait for."""
+        self._synced()
+        load_default()
+
     def _lexical_scorer(self) -> LexicalScorer:
-        """IDF over the whole universe: built once per corpus, not once per question."""
-        with self._lock:
-            if self._lex is None:
-                texts, keys, _ = self.sentence_index()
-                # a code line rarely names its file ("which port does the Dockerfile expose?"):
-                # its path words count as its own for matching, never for display
-                self._lex = LexicalScorer([t if is_prose(k[0]) else _code_terms(t, k[0])
-                                           for t, k in zip(texts, keys)])
-            return self._lex
+        """IDF over the whole universe: kept up to date, never built per question."""
+        return self._synced().lex
 
-    def sentence_index(self) -> tuple[list, list, dict]:
-        """Flat sentence universe: texts, their (source, sent_idx) keys, and the reverse map."""
-        with self._lock:
-            if self._sindex is None:
-                texts: list[str] = []
-                keys: list[tuple[str, int]] = []
-                pos: dict[tuple[str, int], int] = {}
-                for src, d in self.docs.items():
-                    for i, (s, _) in enumerate(d["sents"]):
-                        pos[(src, i)] = len(texts)
-                        keys.append((src, i))
-                        texts.append(s)
-                self._sindex = (texts, keys, pos)
-            return self._sindex
-
-    def _embedding_matrix(self, keys: list):
-        """(matrix aligned with the sentence universe, mask of embedded rows) or (None, None)."""
-        if not self.emb:
-            return None, None
-        dim = next(iter(self.emb.values())).shape[1]
-        mat = np.zeros((len(keys), dim), dtype=np.float16)
-        mask = [False] * len(keys)
-        for i, (src, si) in enumerate(keys):
-            block = self.emb.get(src)
-            if block is not None and si < block.shape[0] and block.shape[1] == dim:
-                mat[i] = block[si]
-                mask[i] = True
-        return (mat, mask) if any(mask) else (None, None)
+    def sentence_index(self) -> tuple[list, list]:
+        """Flat sentence universe: texts and their (source, sent_idx) keys."""
+        u = self._synced()
+        return u.texts, u.keys
 
     def sentence_of(self, edge: dict) -> str:
         return self.docs[edge["source"]]["sents"][edge["sent_idx"]][0]
@@ -990,11 +1001,11 @@ class GraphStore:
         lex, snap, edges = self._ask_snapshot(question, dense=requested != "lexical")
         scores, name, conf = self._score_sentences(question, lex, snap, requested, budget)
         if requested == "learned":
-            scores, defined = self._definitions_first(question, scores, snap)
+            scores, defined = self._definitions_first(question, scores, snap, lex)
             if defined and conf is not None and len(question.split()) == 1:
                 conf = max(conf, LOW_CONFIDENCE)   # a bare name asks for its definition
-        scores = _pull_up_successors(scores, snap.keys)
-        if not snap.ents and not any(s > 0 for s in scores):
+        scores = _pull_up_successors(scores, snap)
+        if not snap.ents and not (scores > 0).any():
             return (COMPACT_NONE if style == "compact" else f"no material for '{question}'"), None
         if style == "compact":
             whole = self._whole_corpus(snap, budget)
@@ -1010,19 +1021,21 @@ class GraphStore:
         sents = self._sentence_lines(snap.texts, snap.keys, scores, body, budget)
         return "\n".join(body + (["--"] + sents if sents else [])), conf
 
-    @staticmethod
-    def _definitions_first(question, scores, snap):
+    def _definitions_first(self, question, scores, snap, lex):
         """(scores, whether any was found) with the lines that define a name in the question
         above every other line. 1,251 public questions over 63 repositories (Semble's), first
         version, designed on half of the repositories: see the README for both halves."""
         names = asked_names(question)
         if not names:
             return scores, False
-        first = definition_lines(names, snap.texts, [k[0] for k in snap.keys],
-                                 lambda src: not is_prose(src))
-        out, top = list(scores), max(scores, default=0.0)
-        for r, i in enumerate(first):
-            out[i] = top + 1.0 + (len(first) - r)
+        # only the lines that hold the name's words can define it
+        rows = sorted({i for name in names for i in lex.holding(set(tokenize(
+            name.replace("$", " ")))).tolist() if i < len(snap.texts)})
+        first = definition_lines(names, [snap.texts[i] for i in rows],
+                                 [snap.keys[i][0] for i in rows], lambda src: not is_prose(src))
+        out, top = scores.copy(), scores.max(initial=0.0)
+        for r, j in enumerate(first):
+            out[rows[j]] = top + 1.0 + (len(first) - r)
         return out, bool(first)
 
     def _whole_corpus(self, snap, budget) -> str | None:
@@ -1031,7 +1044,7 @@ class GraphStore:
         tokens: on a 1.9k-token document one `ask` saved 1.3x and could miss the answer."""
         if not snap.texts or self.ledger.raw_tokens > budget:
             return None
-        docs = len(snap.doc_sents)
+        docs = len(snap.docs)
         lines, prev = [COMPACT_WHOLE.format(docs=docs, s="" if docs == 1 else "s")], None
         for (src, si), t in zip(snap.keys, snap.texts):
             where = (src, snap.section((src, si)))   # in document order a tag that repeats
@@ -1045,8 +1058,8 @@ class GraphStore:
         """(lexical scorer, snapshot, retrieved edges). Read under the lock, scored outside it:
         one model load must not serialize every other reader and writer behind this call."""
         with self._lock:
-            texts, keys, pos = self.sentence_index()
-            lex = self._lexical_scorer()
+            u = self._synced()
+            lex = u.lex
             ents = self.question_entities(question)
             edges, seen = [], set()
             for ent in ents:
@@ -1056,14 +1069,13 @@ class GraphStore:
                         edges.append(e)
             # every retrieved fact boosts its own sentence, whether or not the line survives;
             # code facts do not: a name like `pay` sits on dozens of lines (15/30 against 18/30)
-            boost = {pos[(e["source"], e["sent_idx"])] for e in edges
-                     if (e["source"], e["sent_idx"]) in pos and e.get("pattern") != "syntax"}
-            mat, mask = self._embedding_matrix(keys) if dense else (None, None)
-            snap = _AskSnapshot(texts=texts, keys=keys, ents=ents, boost=boost, mat=mat,
-                                mask=mask, cover=self._embedded_note(),
-                                doc_sents={src: d["sentences"] for src, d in self.docs.items()},
-                                sections={src: d.get("sections") for src, d in self.docs.items()},
-                                lines={src: d.get("lines") for src, d in self.docs.items()})
+            boost = {row for e in edges if e.get("pattern") != "syntax"
+                     and (row := u.row((e["source"], e["sent_idx"]))) is not None}
+            mat, rows, mask = u.matrix(self.emb) if dense else (None, None, None)
+            snap = _AskSnapshot(texts=u.texts, keys=u.keys, ents=ents, boost=boost,
+                                lexical=lex.scores(question, boost), starts=u.starts,
+                                docs=dict(self.docs), mat=mat, rows=rows, mask=mask,
+                                cover=self._embedded_note())
         return lex, snap, edges
 
     def _embedded_note(self) -> str:
@@ -1077,8 +1089,8 @@ class GraphStore:
         sentence scores 0, so the two scales must never be compared row by row. Confidence is
         the learned model's own probability for its best sentence; the other scorers report
         none, their numbers being an order and not a likelihood."""
-        lexical = lex.score(question, snap.boost)
-        if requested == "lexical" or not lex.n:
+        lexical = snap.lexical
+        if requested == "lexical" or not lexical.size:
             return lexical, "lexical", None
         if requested == "learned" and snap.mat is not None \
                 and getattr(self.extractor, "vectors", False):
@@ -1093,13 +1105,11 @@ class GraphStore:
         q = self._encode_question(question, width=snap.mat.shape[1])
         if q is None:
             return lexical, note, None
-        sonar = SonarScorer(snap.mat, lambda _texts: q).score(question, snap.boost)
-        out = []
-        for i in range(lex.n):
-            if not snap.mask[i]:
-                out.append(lexical[i])
-            else:                                  # the floor keeps `no material` reachable
-                out.append(DENSE_OFFSET + sonar[i] if sonar[i] >= DENSE_FLOOR else 0.0)
+        sonar = SonarScorer(snap.mat, lambda _texts: q).score(
+            question, np.flatnonzero(np.isin(snap.rows, list(snap.boost))).tolist())
+        sonar = np.asarray(sonar, dtype=float)     # the floor keeps `no material` reachable
+        out = lexical.copy()
+        out[snap.rows] = np.where(sonar >= DENSE_FLOOR, DENSE_OFFSET + sonar, 0.0)
         return out, f"dense{snap.cover}", None
 
     def _interleaved(self, question, lex, lexical, snap, budget):
@@ -1111,12 +1121,12 @@ class GraphStore:
         scored cosine 0.85). XQuAD, against either ranking alone: Thai 63.4 % (vectors 52.4, lexical
         62.9), Arabic 82.2 (81.7, 71.9); Spanish over English text 95.7 (lexical 43)."""
         dense, _, _ = self._score_sentences(question, lex, snap, "dense", budget)
-        plain = replace(snap, mat=None, mask=None)    # the scorer was fitted
+        plain = replace(snap, mat=None, rows=None, mask=None)    # the scorer was fitted
         learned, conf = self._learned_scores(question, lex, lexical, plain, budget)  # without e5
         q = set(tokenize(question))
-        if sum(t in lex.df for t in q) < VECTOR_ONLY_BELOW * max(1, len(q)):
+        if sum(lex.df.get(t, 0) > 0 for t in q) < VECTOR_ONLY_BELOW * max(1, len(q)):
             if learned is None:                   # the words found nothing: the vectors find
-                best = max(dense, default=0.0) - DENSE_OFFSET     # the topic, never whether
+                best = dense.max(initial=0.0) - DENSE_OFFSET     # the topic, never whether
                 judge = getattr(self.extractor, "confidence", None)  # the answer is there
                 p = judge(2 * best - 1) if best >= 0 and judge else 0.0
                 conf = min(p, VECTORS_ALONE_MAX)
@@ -1124,12 +1134,11 @@ class GraphStore:
         if learned is None:
             learned = lexical
         n = len(dense)
-        by_learned = {i: r for r, i in enumerate(rank(learned, n))}
-        by_dense = {i: r for r, i in enumerate(rank(dense, n))}
-        out = []
-        for i in range(n):
-            a = by_learned[i] if learned[i] > 0 else n
-            out.append(1.0 / (1 + min(a, by_dense[i])) + 1e-6 / (1 + max(a, by_dense[i])))
+        by_learned, by_dense = np.empty(n), np.empty(n)
+        by_learned[np.argsort(-learned, kind="stable")] = np.arange(n)
+        by_dense[np.argsort(-dense, kind="stable")] = np.arange(n)
+        a = np.where(learned > 0, by_learned, n)
+        out = 1.0 / (1 + np.minimum(a, by_dense)) + 1e-6 / (1 + np.maximum(a, by_dense))
         return out, "interleaved", conf
 
     def _encode_question(self, question, width=None):
@@ -1163,7 +1172,8 @@ class GraphStore:
         norm = float(np.linalg.norm(q))
         if norm:
             q = q / norm                           # a stray scale must not skew cosine
-        cos = np.clip(np.asarray(snap.mat, dtype=np.float32) @ q, -1.0, 1.0)
+        cos = np.zeros(len(snap.texts), dtype=np.float32)
+        cos[snap.rows] = np.clip(snap.mat @ q, -1.0, 1.0)
         return cos, snap.mask
 
     def sentence_avgdl(self) -> float:
@@ -1180,14 +1190,14 @@ class GraphStore:
         ranking. The fit path and the query path go through this one rule, so the shortlist and
         the feature columns cannot drift apart between them."""
         lex, snap, _edges = self._ask_snapshot(question, dense=True)
-        return self._candidates(question, lex, lex.score(question, snap.boost), snap,
+        return self._candidates(question, lex, snap.lexical, snap,
                                 budget, model, avgdl)
 
     def _candidates(self, question, lex, lexical, snap, budget, model, avgdl=None):
         # the shortlist grows with the budget: a fixed cap would truncate the block that the
         # lexical arm keeps filling, and silently compare two different depths
         width = max(ASK_CANDIDATES, int(budget) // ASK_CAND_TOKENS)
-        cand = [i for i in rank(lexical, width) if lexical[i] > 0]
+        cand = rank_positive(lexical, width)
         ctx = self._feature_context(question, lex, lexical, snap, cand, model, avgdl)
         return cand, [snap.texts[i] for i in cand], ctx
 
@@ -1206,7 +1216,7 @@ class GraphStore:
         if not cand:
             return None, None
         p = model.predict_proba(featurize(question, texts, ctx))   # monotonic in the score
-        out = [0.0] * len(lexical)
+        out = np.zeros(len(lexical))
         order = rank(p)
         for place, j in enumerate(order, start=1):
             out[cand[j]] = 1.0 / place
@@ -1280,9 +1290,7 @@ class GraphStore:
         seen: set[str] = set()
         skips = 0
         fmt = fmt or _full_line
-        for i in rank(scores):
-            if scores[i] <= 0:
-                break
+        for i in rank_positive(scores):
             if texts[i] in seen:
                 continue
             src, si = keys[i]
@@ -1304,9 +1312,7 @@ class GraphStore:
         picked: list[int] = []
         seen: set[str] = set()
         skips = 0
-        for i in rank(scores):
-            if scores[i] <= 0:
-                break
+        for i in rank_positive(scores):
             if snap.texts[i] in seen:
                 continue
             trial = self._render_compact(snap, [*picked, i])
@@ -1368,8 +1374,10 @@ class GraphStore:
 
     # -- persistence ----------------------------------------------------------------
     def save(self) -> None:
+        self._unsaved = False
         if self.path is None:
             return
+        t0 = time.monotonic()
         with self._lock:
             data = {"version": 1, "next_id": self.next_id,
                     "raw_tokens": self.ledger.raw_tokens, "docs": self.docs,
@@ -1387,6 +1395,8 @@ class GraphStore:
                 print(f"cogito-mcp: embeddings sidecar not written ({exc}); "
                       "ask ranks lexically after a reload", file=sys.stderr)
             self.persisted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")  # noqa: UP017
+        self._saved = time.monotonic()
+        self._save_cost = self._saved - t0
 
     def load(self) -> None:
         if self.path is None or not self.path.exists():

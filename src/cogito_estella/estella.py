@@ -10,12 +10,13 @@ from pathlib import Path
 
 from cogito_estella.mcp.server import (
     ASK_BUDGET_MAX,
-    CONTEXT_TEMPLATE,
     DEFAULT_BUDGET,
     DEFAULT_SCORER,
+    with_context,
 )
 from cogito_estella.mcp.store import GraphStore
 from cogito_estella.mcp.vectors import lite_factory
+from cogito_estella.memory import RELEVANT, Memory
 
 
 class Estella:
@@ -28,11 +29,15 @@ class Estella:
     multilingual sentence vectors (a 118 MB model, fetched once) so a question can find a
     passage in another language; `vectors=False` leaves them out. Every question first reads
     again the files that changed; files that .gitignore excludes are left out unless
-    `gitignore=False`."""
+    `gitignore=False`.
+
+    `memory=".cogito"` (a folder, a file, or a `Memory`) also keeps what is said: hand every
+    message to `remember`, ask with `recall`, and `context` adds the past messages that bear
+    on the question."""
 
     def __init__(self, *paths, full: bool = False, budget: int = DEFAULT_BUDGET,
                  save_to: str | Path | None = None, vectors: bool | None = None,
-                 gitignore: bool = True):
+                 gitignore: bool = True, memory: str | Path | Memory | None = None):
         if full:
             from cogito_estella.mcp.server import build_extractor
             from cogito_estella.mcp.weights import ensure_spacy_model, resolve
@@ -45,6 +50,7 @@ class Estella:
             factory = lite_factory(vectors)
             full_factory = self._full_loader() if importlib.util.find_spec("torch") else None
         self.budget = budget
+        self.memory = memory if memory is None or isinstance(memory, Memory) else Memory(memory)
         self.store = GraphStore(extractor_factory=factory, full_factory=full_factory,
                                 path=Path(save_to) / "graph.json" if save_to else None,
                                 gitignore=gitignore)
@@ -88,6 +94,27 @@ class Estella:
         return self.store.ask_compact(question, self.budget, DEFAULT_SCORER,
                                       widen_to=min(2 * self.budget, ASK_BUDGET_MAX))
 
-    def context(self, question: str) -> str:
-        """`question` preceded by those passages: send it to any model as the user message."""
-        return CONTEXT_TEMPLATE.format(context=self.ask(question), question=question)
+    def context(self, question: str, *, exclude=()) -> str:
+        """`question` preceded by those passages, and by what memory holds about it: send it
+        to any model as the user message. `exclude`: ids of messages the model still sees."""
+        docs = self.ask(question) if self.store.docs else ""
+        past = self.memory.recall(question, relevant=RELEVANT, exclude=exclude) \
+            if self.memory is not None else ""
+        return with_context(question, docs, past)
+
+    def _remembers(self) -> Memory:
+        if self.memory is None:
+            raise RuntimeError('no memory: open it with Estella(..., memory=".cogito")')
+        return self.memory
+
+    def remember(self, text: str, **about) -> str:
+        """Keep one message (`session`, `speaker`, `id`, `at`); returns its id."""
+        return self._remembers().remember(text, **about)
+
+    def recall(self, question: str, **options) -> str:
+        """The past messages that answer `question`, dated, oldest first; "" if none."""
+        return self._remembers().recall(question, **options)
+
+    def forget(self, id=None, *, session: str | None = None) -> int:
+        """Delete messages by id, or a whole session; returns how many."""
+        return self._remembers().forget(id, session=session)

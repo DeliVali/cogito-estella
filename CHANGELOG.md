@@ -2,7 +2,7 @@
 
 Format: [Keep a Changelog 1.1](https://keepachangelog.com/) · Versioning: [SemVer 2.0.0](https://semver.org/).
 
-## [Unreleased]
+## [0.22.0] - 2026-12-23
 
 ### Added
 - **Memory of past conversations, for any harness.** `Memory(".cogito")` keeps every message in one SQLite file (`remember`, about 0.2 ms) and returns the ones that answer a question, dated, within a token budget (`recall`, about 1 ms); `forget` removes them from the answers and the disk. Over MCP (`--memory`: `recall`, `remember`, `forget`), HTTP (`/remember`, `/recall`, `/forget`), commands, Python, and hooks for Claude Code, Codex and Gemini CLI (`cogito-estella hook`), which need no decision from the model. LoCoMo, five held-out conversations, share of the answering messages in 500 tokens: 74.4 %, against 60.8 % for BM25 and 62.4 % for `ask` with each message as a document.
@@ -17,6 +17,8 @@ Format: [Keep a Changelog 1.1](https://keepachangelog.com/) · Versioning: [SemV
 - **One text over a million characters no longer leaves the whole folder without an index**: spaCy refused it and the indexing stopped there.
 
 ## [0.21.0] - 2026-12-23
+
+Not published on its own: it ships with 0.22.0.
 
 ### Fixed
 - **An edit reaches the next answer.** The index was read once, at startup: an agent that changed `TIMEOUT = 5` to `30` and then asked got `5` back until the server restarted. Every call now compares the files' names, sizes and times first, reads again what changed, adds new files and drops deleted ones. An unchanged tree costs a directory listing; where that takes over half a second it runs for at most a tenth of the time. Files deleted between two sessions also leave the saved index.

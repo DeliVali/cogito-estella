@@ -1,4 +1,4 @@
-# Cogito Estella (v0.21.0)
+# Cogito Estella (v0.22.0)
 
 [![CI](https://github.com/DeliVali/cogito-estella/actions/workflows/ci.yml/badge.svg)](https://github.com/DeliVali/cogito-estella/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/cogito-estella)](https://pypi.org/project/cogito-estella/)
@@ -335,7 +335,7 @@ hobbies?"). No embedding model was compared.
 
 **Speed.** On 4 CPU cores, words only, median of five:
 
-| | 0.21.0 | now |
+| | 0.21.0 | 0.22.0 |
 | :--- | ---: | ---: |
 | Answer right after an edit, redis (458k lines) | 8.0 s | 0.31 s |
 | Answer right after an edit, pydantic (180k lines) | 3.6 s | 0.17 s |

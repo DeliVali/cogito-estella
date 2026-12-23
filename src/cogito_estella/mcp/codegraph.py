@@ -5,6 +5,7 @@ any language tree-sitter reads (the `[full]` extra)."""
 from __future__ import annotations
 
 import bisect
+import sys
 from pathlib import Path
 
 LANGUAGES = {
@@ -33,6 +34,9 @@ _NAMES = {"identifier", "type_identifier", "simple_identifier", "property_identi
           "field_identifier", "name", "constant", "user_type", "scoped_identifier"}
 
 
+_WARNED = False
+
+
 def language(name: str) -> str | None:
     return LANGUAGES.get(Path(name).suffix.lower())
 
@@ -43,6 +47,16 @@ def available() -> bool:
     except ImportError:
         return False
     return True
+
+
+def _warn_once(exc: ImportError) -> None:
+    """Release 2.0 of the parser package dropped `get_parser`, and every code graph came out
+    empty without a word: an empty graph has to say why."""
+    global _WARNED
+    if not _WARNED:
+        _WARNED = True
+        print(f"cogito-mcp: no code graph, the parser package cannot be used ({exc}); install "
+              "with: pip install 'tree-sitter-language-pack>=0.7,<2'", file=sys.stderr)
 
 
 def _is_def(t: str) -> bool:
@@ -99,6 +113,10 @@ def extract(text: str, source: str, offsets: list[int]) -> list[dict]:
         return []
     try:
         from tree_sitter_language_pack import get_parser
+    except ImportError as exc:                    # not installed, or a release without it
+        _warn_once(exc)
+        return []
+    try:
         parser = get_parser(lang)
     except Exception:                             # noqa: BLE001 - an unsupported grammar is no graph
         return []

@@ -26,10 +26,13 @@ class Estella:
     (needs `pip install 'cogito-estella[full]'`). `save_to=".cogito"` keeps the index on
     disk so the next run does not index unchanged files again. The lite index adds
     multilingual sentence vectors (a 118 MB model, fetched once) so a question can find a
-    passage in another language; `vectors=False` leaves them out."""
+    passage in another language; `vectors=False` leaves them out. Every question first reads
+    again the files that changed; files that .gitignore excludes are left out unless
+    `gitignore=False`."""
 
     def __init__(self, *paths, full: bool = False, budget: int = DEFAULT_BUDGET,
-                 save_to: str | Path | None = None, vectors: bool | None = None):
+                 save_to: str | Path | None = None, vectors: bool | None = None,
+                 gitignore: bool = True):
         if full:
             from cogito_estella.mcp.server import build_extractor
             from cogito_estella.mcp.weights import ensure_spacy_model, resolve
@@ -43,7 +46,8 @@ class Estella:
             full_factory = self._full_loader() if importlib.util.find_spec("torch") else None
         self.budget = budget
         self.store = GraphStore(extractor_factory=factory, full_factory=full_factory,
-                                path=Path(save_to) / "graph.json" if save_to else None)
+                                path=Path(save_to) / "graph.json" if save_to else None,
+                                gitignore=gitignore)
         self.store.load()
         for p in paths:
             self.add(p)
@@ -78,6 +82,7 @@ class Estella:
     def ask(self, question: str, deep: bool = False) -> str:
         """The passages that answer `question`, one `[file § section] passage` per line.
         `deep=True` first calls `deep()`."""
+        self.store.refresh()
         if deep:
             self.deep()
         return self.store.ask_compact(question, self.budget, DEFAULT_SCORER,

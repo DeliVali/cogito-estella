@@ -514,7 +514,7 @@ wheels = [
 
 [[package]]
 name = "cogito-estella"
-version = "0.20.1"
+version = "0.21.0"
 source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },
@@ -527,6 +527,7 @@ dependencies = [
     { name = "onnx" },
     { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "onnxruntime", version = "1.31.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "pypdf" },
     { name = "spacy" },
     { name = "tiktoken" },
     { name = "tokenizers" },
@@ -557,9 +558,6 @@ mcp = [
     { name = "transformers" },
     { name = "tree-sitter-language-pack" },
 ]
-pdf = [
-    { name = "pypdf" },
-]
 sonar = [
     { name = "sonar-space" },
     { name = "torch" },
@@ -585,7 +583,7 @@ requires-dist = [
     { name = "onnx", specifier = ">=1.15" },
     { name = "onnxruntime", marker = "python_full_version < '3.11'", specifier = ">=1.17,<1.24" },
     { name = "onnxruntime", marker = "python_full_version >= '3.11'", specifier = ">=1.17" },
-    { name = "pypdf", marker = "extra == 'pdf'", specifier = ">=4" },
+    { name = "pypdf", specifier = ">=4" },
     { name = "sacrebleu", marker = "extra == 'data'", specifier = ">=2.4" },
     { name = "safetensors", marker = "extra == 'full'", specifier = ">=0.4" },
     { name = "sentencepiece", marker = "extra == 'full'", specifier = ">=0.2" },
@@ -597,7 +595,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'sonar'", specifier = ">=2.7" },
     { name = "tqdm", marker = "extra == 'data'", specifier = ">=4.66" },
     { name = "transformers", marker = "extra == 'full'", specifier = ">=4.57,<5" },
-    { name = "tree-sitter-language-pack", marker = "extra == 'full'", specifier = ">=0.7" },
+    { name = "tree-sitter-language-pack", marker = "extra == 'full'", specifier = ">=0.7,<2" },
     { name = "wtpsplit", marker = "extra == 'sonar'", specifier = ">=2.1" },
 ]
 provides-extras = ["sonar", "data", "graph", "full", "mcp", "pdf"]

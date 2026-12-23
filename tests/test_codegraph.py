@@ -61,3 +61,16 @@ def test_unknown_language_and_lite_mode_give_no_graph():
     st = GraphStore(extractor=TextOnlyExtractor())
     st.ingest_text(PY, "w.py")
     assert not st.edges and st.docs["w.py"]["lite"]
+
+
+def test_a_parser_package_without_get_parser_says_so(monkeypatch, capsys):
+    import sys
+    import types
+
+    from cogito_estella.mcp import codegraph
+    monkeypatch.setitem(sys.modules, "tree_sitter_language_pack",
+                        types.ModuleType("tree_sitter_language_pack"))
+    monkeypatch.setattr(codegraph, "_WARNED", False)
+    assert codegraph.extract("x = 1\n", "a.py", [0]) == []
+    assert codegraph.extract("x = 1\n", "a.py", [0]) == []
+    assert capsys.readouterr().err.count("no code graph") == 1

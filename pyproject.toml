@@ -1,7 +1,8 @@
 [project]
 name = "cogito-estella"
-version = "0.20.1"
-description = "Cogito Estella — Latent Graph Engine: non-autoregressive decoding of sentence embeddings into knowledge graphs"
+version = "0.21.0"
+description = "MCP server that gives an agent only the lines that answer its question, from code, PDF, Word, Excel and PowerPoint. Local, no LLM calls."
+keywords = ["mcp", "mcp-server", "agents", "claude-code", "rag", "retrieval", "code-search", "document-search", "local"]
 readme = "README.md"
 license = { text = "Apache-2.0" }
 classifiers = ["License :: OSI Approved :: Apache Software License", "Programming Language :: Python :: 3.10", "Programming Language :: Python :: 3.11", "Programming Language :: Python :: 3.12", "Programming Language :: Python :: 3.13"]
@@ -18,6 +19,7 @@ dependencies = [
     "onnx>=1.15",
     "tokenizers>=0.15",
     "huggingface-hub>=0.23",
+    "pypdf>=4",
 ]
 
 [project.optional-dependencies]
@@ -36,7 +38,7 @@ graph = [
 ]
 full = [
     "torch>=2.7",
-    "tree-sitter-language-pack>=0.7",
+    "tree-sitter-language-pack>=0.7,<2",   # 2.0 removed get_parser
     "huggingface-hub>=0.23",
     "sentencepiece>=0.2",
     "transformers>=4.57,<5",
@@ -45,9 +47,7 @@ full = [
 mcp = [
     "cogito-estella[full]",
 ]
-pdf = [
-    "pypdf>=4",
-]
+pdf = []        # in the base install since 0.21; the name stays for existing commands
 
 [project.scripts]
 cogito-mcp = "cogito_estella.mcp.server:main"

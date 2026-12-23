@@ -1,4 +1,4 @@
-# Cogito Estella (v0.20.1)
+# Cogito Estella (v0.21.0)
 
 [![CI](https://github.com/DeliVali/cogito-estella/actions/workflows/ci.yml/badge.svg)](https://github.com/DeliVali/cogito-estella/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/cogito-estella)](https://pypi.org/project/cogito-estella/)
@@ -14,13 +14,28 @@
 ![code graph](https://img.shields.io/badge/code%20graph-tree--sitter-purple)
 ![formats](https://img.shields.io/badge/reads-code%2C%20docx%2C%20pptx%2C%20xlsx%2C%20pdf%2C%20epub-green)
 
+<!-- mcp-name: io.github.DeliVali/cogito-estella -->
+
 Your agent reads a few hundred tokens instead of whole files. Point Estella at a folder
 of documents or code; for every question it returns only the lines that answer it, each
 tagged with its file and section. Indexing spends no LLM tokens.
 
 In long Claude Code sessions over a mixed project (code, PDF, Word, Excel, PowerPoint),
 Opus answered 39 of 40 questions with Estella and 24 with its own `Read`/`Grep`, for
-$4.97 instead of $18.34 ([measured](#measured)).
+$4.97 instead of $18.34 ([measured](#measured)). That comparison leaves out the shell: an
+agent that may run scripts opens those formats by itself and gets the same answers
+([when it helps](#when-it-helps-and-when-it-does-not)).
+
+## When it helps, and when it does not
+
+- **It helps** agents without a shell (Claude Desktop, chat apps, restricted setups), small
+  local models that cannot hold whole files, folders that mix code with Word, Excel,
+  PowerPoint and PDF, and questions in one language over documents in another.
+- **It does not help** a strong model with a shell on a small project. We gave Claude
+  subagents 12 questions over two Python packages and three office files, two runs with
+  Estella and two without: 12 of 12 every time, for the same tokens (138k to 140k).
+- **For code alone**, look at [Semble](https://github.com/MinishLab/semble) too: see
+  [Measured](#measured).
 
 ## Quick start
 
@@ -71,20 +86,27 @@ Keep the file tools for editing. Many small models never call a tool at all; sen
 - Text and code in any language: `.py`, `.ts`, `.kt`, `.swift`, `.java`, `.go`, `.dart`,
   `.json`, `.yaml`, `Dockerfile`, `Podfile`... Binary files are recognized by content, not
   by extension.
-- Documents: Markdown, HTML, PDF (`[pdf]` extra), Word, PowerPoint, Excel, OpenDocument,
-  EPUB, RTF, email (`.eml`) and Jupyter notebooks, with no extra dependency.
-- A folder walk skips `.git`, `.env`, `.venv`, `node_modules`, build output and files over
-  2 MB, and keeps `.github`, `.gitlab`, `.circleci` and `.devcontainer`.
+- Documents: Markdown, HTML, PDF, Word, PowerPoint, Excel, OpenDocument,
+  EPUB, RTF, email (`.eml`) and Jupyter notebooks.
+- A folder walk skips what `.gitignore` excludes, `.git`, `.env`, `.venv`, `node_modules`,
+  build output and files over 2 MB, and keeps `.github`, `.gitlab`, `.circleci` and
+  `.devcontainer`. A folder you name is indexed even when git ignores it;
+  `--no-gitignore` (`Estella(..., gitignore=False)`) reads everything else too.
+
+The index follows your files. Before each answer Estella compares names, sizes and times,
+reads again what changed and drops what was deleted, so an agent never gets back a line it
+has just replaced.
 
 Prose is split into sentences and keeps its Markdown heading path
 (`[CHANGELOG.md § 0.9.0] …`). Code is split into lines, and a line is found by its words,
-the parts of its identifiers (`timeoutSeconds` by "timeout") and its file path. In a
-reply, code lines are grouped under their file, in file order:
+the parts of its identifiers (`timeoutSeconds` by "timeout") and its file path. When the question names a
+symbol (`AsyncClient`), the line that defines it comes first. In a
+reply, code lines are grouped under their file, in file order, with their line numbers:
 
 ```
 [httpx/_config.py]
-  DEFAULT_TIMEOUT_CONFIG = Timeout(timeout=5.0)
-  DEFAULT_LIMITS = Limits(max_connections=100, max_keepalive_connections=20)
+  246: DEFAULT_TIMEOUT_CONFIG = Timeout(timeout=5.0)
+  247: DEFAULT_LIMITS = Limits(max_connections=100, max_keepalive_connections=20)
 ```
 
 Human languages too, and across them: the lite index keeps a multilingual sentence vector
@@ -171,7 +193,7 @@ Every tool declares MCP annotations: the readers are read-only and `ingest` neve
 deletes, which lets clients such as Codex run them unattended.
 
 Server flags: `--full`, `--profile compact|full`, `--ingest PATH`, `--budget`, `--http`,
-`--dir`, `--device`, `--no-download`.
+`--dir`, `--device`, `--no-download`, `--no-vectors`, `--no-gitignore`.
 
 ## Measured
 
@@ -211,6 +233,23 @@ With every relevant Wikipedia paragraph pasted into the prompt the same agent an
 papers Estella read 2.6k input tokens per question against 16.4k for `Read`/`Grep`; on the
 unseen code, 3.9k against 8.4k (one identifier finds its line, so `grep` is cheap there).
 
+**Finding the right file in unseen code.** [Semble](https://github.com/MinishLab/semble)
+publishes 1,251 questions over 63 repositories in 19 languages, each with the files that
+answer it. Share of those files named in a reply of at most N tokens; `bench/code_search.py`
+repeats it, with no model:
+
+| | 300 | 500 | 1,000 |
+| :--- | ---: | ---: | ---: |
+| BM25 over 15-line chunks | 59.2 % | 69.7 % | 80.1 % |
+| Estella 0.20.1 | 74.2 % | 80.1 % | 87.5 % |
+| **Estella 0.21.0** | **80.1 %** | **86.2 %** | **92.2 %** |
+| Semble, as its authors report it | | 82.5 % | 90.8 % |
+
+The last row comes from Semble's own benchmark page and counts tokens a little differently,
+so read it as "close", not as a win. The gain over 0.20.1 is in questions that are a symbol's
+name (59.1 % to 94.9 % at 500 tokens), from putting the line that defines it first. That rule
+was written on half of the repositories; on the other half recall goes from 78.6 % to 85.0 %.
+
 Small local models: on 8 Wikipedia articles and 48 questions per model (Qwen2.5 1.5B and
 3B, CPU), sending `context` instead of the whole article kept accuracy within noise
 (McNemar p = 0.39 and 0.65) at 3 to 5 times fewer prompt tokens. The 1.5B never calls a
@@ -224,7 +263,8 @@ held-out sentences whose entity and relation combinations never appeared in trai
 From 1.0 these follow semantic versioning: removing or renaming any of them needs a
 new major version, while additions come in minor versions.
 
-- Python: `Estella(*paths, full=False, budget=300, save_to=None, vectors=None)` with `add`, `ask`,
+- Python: `Estella(*paths, full=False, budget=300, save_to=None, vectors=None,
+  gitignore=True)` with `add`, `ask`,
   `context` and `deep`.
 - Commands: `cogito-estella setup|ask|context` and the `cogito-mcp` flags listed under
   Tools.

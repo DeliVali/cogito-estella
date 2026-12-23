@@ -2,6 +2,23 @@
 
 Format: [Keep a Changelog 1.1](https://keepachangelog.com/) · Versioning: [SemVer 2.0.0](https://semver.org/).
 
+## [0.21.0] - 2026-12-23
+
+### Fixed
+- **An edit reaches the next answer.** The index was read once, at startup: an agent that changed `TIMEOUT = 5` to `30` and then asked got `5` back until the server restarted. Every call now compares the files' names, sizes and times first, reads again what changed, adds new files and drops deleted ones. An unchanged tree costs a directory listing; where that takes over half a second it runs for at most a tenth of the time. Files deleted between two sessions also leave the saved index.
+- **Two folders with the same file name keep both.** `cogito-mcp api/ web/` with a `README.md` in each kept only the last one. The second is now `web/README.md`.
+- **The code graph of the full server is back.** `tree-sitter-language-pack` 2.0 (December 6, 2026) removed `get_parser`, so a fresh `pip install "cogito-estella[full]"` built an empty code graph without a word. The dependency is held under 2 and a package that cannot be used is named on stderr.
+
+### Added
+- **The definition comes first.** When the question is or contains a code name (`AsyncClient`, `Rack::Response`, `max_retries`), the lines that define it lead the reply. Semble's 1,251 public questions over 63 repositories, share of the right files in the reply against 0.20.1: 300 tokens 74.2 % to 80.1 %, 500 tokens 80.1 % to 86.2 %, 1,000 tokens 87.5 % to 92.2 %. Questions that are a symbol's name: 59.1 % to 94.9 % at 500. On the half of the repositories not looked at while writing it: 78.6 % to 85.0 %. `bench/code_search.py` repeats the measure.
+- **Line numbers on code lines** (`247: DEFAULT_LIMITS = ...`), so an agent can open or edit the place. They cost 1.1 points of the same measure at 500 tokens and 3.2 at 300, included in the figures above.
+- **`.gitignore` is respected**, so `secrets.json` or generated code no longer reach a reply. A folder named on purpose is indexed even when it is ignored; `--no-gitignore` and `Estella(..., gitignore=False)` turn it off. A folder walk no longer enters `node_modules` at all.
+- `server.json` and the `mcp-name` mark for the official MCP Registry.
+
+### Changed
+- **PDF works in the base install.** `pip install cogito-estella` and `uvx cogito-estella` skipped every PDF unless the `[pdf]` extra was named; `pypdf` is now a base dependency and the extra stays as an empty alias.
+- The README says when Estella does not help: a strong model with a shell answered the same 12 questions right with and without it, for the same tokens.
+
 ## [0.20.1] - 2026-10-15
 
 ### Fixed

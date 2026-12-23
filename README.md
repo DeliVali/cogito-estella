@@ -86,8 +86,8 @@ Keep the file tools for editing. Many small models never call a tool at all; sen
 - Text and code in any language: `.py`, `.ts`, `.kt`, `.swift`, `.java`, `.go`, `.dart`,
   `.json`, `.yaml`, `Dockerfile`, `Podfile`... Binary files are recognized by content, not
   by extension.
-- Documents: Markdown, HTML, PDF (`[pdf]` extra), Word, PowerPoint, Excel, OpenDocument,
-  EPUB, RTF, email (`.eml`) and Jupyter notebooks, with no extra dependency.
+- Documents: Markdown, HTML, PDF, Word, PowerPoint, Excel, OpenDocument,
+  EPUB, RTF, email (`.eml`) and Jupyter notebooks.
 - A folder walk skips what `.gitignore` excludes, `.git`, `.env`, `.venv`, `node_modules`,
   build output and files over 2 MB, and keeps `.github`, `.gitlab`, `.circleci` and
   `.devcontainer`. A folder you name is indexed even when git ignores it;

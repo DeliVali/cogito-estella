@@ -16,6 +16,7 @@ Format: [Keep a Changelog 1.1](https://keepachangelog.com/) · Versioning: [SemV
 - `server.json` and the `mcp-name` mark for the official MCP Registry.
 
 ### Changed
+- **PDF works in the base install.** `pip install cogito-estella` and `uvx cogito-estella` skipped every PDF unless the `[pdf]` extra was named; `pypdf` is now a base dependency and the extra stays as an empty alias.
 - The README says when Estella does not help: a strong model with a shell answered the same 12 questions right with and without it, for the same tokens.
 
 ## [0.20.1] - 2026-10-15

@@ -19,6 +19,7 @@ dependencies = [
     "onnx>=1.15",
     "tokenizers>=0.15",
     "huggingface-hub>=0.23",
+    "pypdf>=4",
 ]
 
 [project.optional-dependencies]
@@ -46,9 +47,7 @@ full = [
 mcp = [
     "cogito-estella[full]",
 ]
-pdf = [
-    "pypdf>=4",
-]
+pdf = []        # in the base install since 0.21; the name stays for existing commands
 
 [project.scripts]
 cogito-mcp = "cogito_estella.mcp.server:main"
